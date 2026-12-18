@@ -13,6 +13,10 @@ Run each command separately so the task log shows live progress.
 | --- | --- |
 | `colab-ultra init` | Configure ADC, alerts and the optional VPS sentinel. Sync the shared VM library when local Drive is available. |
 | `colab-ultra sync-remote` | Deploy the current checkout's runtime to `~/ColabUltra/scripts/cu_remote/`. |
+| `colab-ultra shard plan -p tiles --run-name first_batch` | Partition project prompts into a Drive run manifest. Set the same run name in `code/pipeline_worker.json`. |
+| `colab-ultra shard status -p tiles` | Inspect shard completion, worker heartbeats and failures. Add `--json` for per-shard details. |
+| `colab-ultra shard clean -p tiles --stage dit` | Preview stage cleanup. Add `--yes` to remove its archives and worker records. |
+| `colab-ultra dashboard --project tiles --run-name first_batch` | Monitor Drive shard progress and compute telemetry. |
 | `colab-ultra status --json` | Read active sessions, task heartbeats, GPU load, Drive status, paid balance and burn rate. |
 | `colab-ultra specs` | Compare hardware, native precisions and peak throughput per CU. See the [hardware specifications](references/hardware-specs.md). |
 | `colab-ultra up -s prep --cpu --std-mem` | Allocate a low-cost CPU worker for preparation. Use `--cpu` for high-memory ETL or `--workers N` for multiple nodes. |
@@ -33,8 +37,10 @@ Run each command separately so the task log shows live progress.
 - `~/ColabUltra/models/<model>/<variant>/` holds shared weights, sidecars and a per-variant manifest. Recipes use `cu_remote.models.ensure()` to stage a variant on VM-local storage. See the [model library guide](references/model-library.md).
 - Project files under `~/ColabUltra/<project>/` map to `/content/drive/MyDrive/ColabUltra/<project>/` on Colab. Use `code/`, `data/` and `runs/` for scripts, inputs and results. Project-scoped pulls still support `models/`. Kaggle mirrors the project and syncs outputs.
 - `recipes/` contains standalone inference scripts. Prepare `code/prompts.json` and validate it with a local dry run before allocating a GPU. See the [recipe contract](recipes/README.md).
-- `colab_ultra/remote/` is the source for the VM package `cu_remote`. It contains staging, binary caching, image encoding and VRAM policy. The [staging guide](references/fast-nvme-staging.md) includes a benchmark example.
+- `colab_ultra/remote/` is the source for the VM package `cu_remote`. It contains staging, binary caching, image encoding, spatial tiling (`tiling`), and VRAM policy. The [staging guide](references/fast-nvme-staging.md) includes a benchmark example, and [SeedVR2 benchmarks](references/seedvr2-infer-benchmarks.md) covers the decoupled SeedVR2 7B pipeline.
 - `colab_ultra/telemetry_probe.py` runs on the VM. `colab_ultra/vps_sentinel.py` runs independently on a configured VPS. Workstation configuration lives in `~/.config/colab-ultra/config.json`.
+
+For a custom shard worker, copy `recipes/shard_pipeline_template.py`. Implement CPU `load` and `save` and main-thread `compute` in a `cu_remote.pipeline.StageHandler`. Pass it and a `PipelineConfig` to `ShardPipeline`. Each shard logs a GPU duty-cycle estimate (`gpu`) from compute time divided by measured compute and I/O wait time.
 
 ## Hard Rules
 
@@ -52,3 +58,4 @@ Run each command separately so the task log shows live progress.
 - On Colab High-RAM CPU (`smoke`), staging the 3 MiniMax-H3 HF files (`34,162,458,528` bytes, `workers=3`) to NVMe took **99.46s** (**343.47 MB/s**) with `hf_transfer` (`c=64`, now HF/HTTP default) vs **119.45s** (**285.99 MB/s**) with `aria2` (`c=16`), a **20.1%** speedup.
 - On L4, an Nsight Systems (`nsys`) profile measured **~89.1% active SM utilization**. The workload was compute-bound: `mul_mat_q` accounted for **53.8%**, SageAttention for **~17.8%**, and PCIe memcpy for **~1.3%**.
 - A closed WebSocket can leave a remote task running. After a lost acknowledgement, check `colab-ultra status` and the project's outputs before submitting again. For a missing assignment, recreate the named session with its original hardware flags.
+- On SeedVR2 7B (L4), keep `quant_txt=True` (default): skipping text-branch quantization (`--no-quant-txt`) adds `+3.69 GB` VRAM (`12.10 GB` vs `8.41 GB`) and is slower (`1.301` vs `1.278 s/tile`) due to the `3072×12288` text MLP; decoupling `embed_vae` onto free Kaggle `T4x2` cuts 4,211-tile L4 cost from `~5.54 CU` to `~2.51 CU`.
