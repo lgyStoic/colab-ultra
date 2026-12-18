@@ -22,7 +22,7 @@ from colab_ultra.backends.colab import (
     restart_vm_kernel,
     run_detached,
 )
-from colab_ultra.backends.jupyter import jupyter_exec_ws, jupyter_get_bytes
+from colab_ultra.backends.jupyter import jupyter_exec_ws, jupyter_get_bytes, jupyter_put_bytes
 from colab_ultra.backends.kaggle import (
     _load_kaggle_sessions,
     _save_kaggle_sessions,
@@ -39,7 +39,6 @@ from colab_ultra.backends.kaggle import (
     sync_project_to_kaggle,
 )
 from colab_ultra.config import (
-    BASE_DIR,
     PROBE_LOCAL_PATH,
     load_config,
     resolve_colab_bin,
@@ -166,9 +165,11 @@ def choose_kaggle_for_t4(
     cfg, token_present, quota, now=None,
 ) -> tuple[bool, str | None]:
     """Decide whether to use Kaggle and return any routing message."""
+    if force_kaggle:
+        return True, None
     if is_cpu_or_tpu:
         return False, None
-    if force_kaggle or (not force_colab and is_kaggle_gpu_spec(gpu_raw)):
+    if not force_colab and is_kaggle_gpu_spec(gpu_raw):
         return True, None
 
     is_t4 = gpu_raw.strip().upper() == "T4"
@@ -242,17 +243,25 @@ def cmd_up(args):
         warning_console.print(f"[yellow]⚠️ {route_msg}[/yellow]")
 
     started_sessions = []
+    started_kaggle_vms = []
     if use_kaggle:
+        if getattr(args, "cpu", False) or gpu_raw.upper() in ("CPU", "NONE", "OFF"):
+            gpu_choice = "CPU"
+        elif getattr(args, "tpu", None):
+            gpu_choice = args.tpu
+        else:
+            gpu_choice = gpu_raw if kaggle_gpu_spec else "T4x2"
         for s_name in session_names:
             try:
-                spin_up_kaggle_session(
+                vm = spin_up_kaggle_session(
                     session_name=s_name,
-                    gpu_choice=gpu_raw if kaggle_gpu_spec else "T4x2",
+                    gpu_choice=gpu_choice,
                     cfg=cfg,
                     probe_local_path=PROBE_LOCAL_PATH,
                     quiet=bool(getattr(args, "json", False)),
                     console=console,
                 )
+                started_kaggle_vms.append(vm)
                 started_sessions.append(s_name)
             except Exception as e:
                 if not force_kaggle and not kaggle_gpu_spec and gpu_raw.upper() == "T4":
@@ -306,17 +315,13 @@ def cmd_up(args):
                 if os.path.exists(PROBE_LOCAL_PATH):
                     upload_file_to_vm(vm["proxy_url"], vm["proxy_token"], PROBE_LOCAL_PATH, "content/.colab_probe.py")
                     start_remote_probe_via_runtime(vm["proxy_url"], vm["proxy_token"])
-                    vm["telemetry"] = fetch_vm_telemetry(vm["proxy_url"], vm["proxy_token"], auto_deploy=False)
+                    if getattr(args, "json", False):
+                        vm["telemetry"] = fetch_vm_telemetry(vm["proxy_url"], vm["proxy_token"], auto_deploy=False)
             except Exception:
                 pass
-            init_script = os.path.join(BASE_DIR, "workflows", "init_20tb_drive.py")
-            if os.path.exists(init_script):
-                try:
-                    upload_file_to_vm(vm["proxy_url"], vm["proxy_token"], init_script, "content/init_20tb_drive.py")
-                except Exception:
-                    pass
     try:
-        _record_starts(started_sessions, vms, ccu, getattr(args, "gpu", None))
+        # A successful Kaggle start is free even if the dashboard probe fails.
+        _record_starts(started_sessions, [*vms, *started_kaggle_vms], ccu, getattr(args, "gpu", None))
     except (OSError, ValueError) as exc:
         print(f"Unable to record session billing: {exc}", file=sys.stderr)
 
@@ -471,7 +476,7 @@ if os.path.isfile(os.path.join(_scripts, "cu_remote", "__init__.py")):
     sys.modules.setdefault("fast_stage_nvme", stage)
     sys.modules.setdefault("vram_policy", vram_policy)
 """
-    # Kaggle materializes cu_remote in its prelude before installing the aliases.
+    # Project preludes can materialize cu_remote before installing the aliases.
     bootstrap = prelude + "\n" + aliases if prelude else ""
     return f"""import gc, json, os, subprocess, sys, threading, time
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -568,6 +573,11 @@ def cmd_exec(args):
             sync_project_to_kaggle(p_url, project_name, local_hub)
 
         drive_tok = get_short_lived_drive_token()
+        if drive_tok:
+            try:
+                jupyter_put_bytes(p_url, "", "/content/.cu_drive_token", drive_tok.encode("utf-8"), timeout=15)
+            except Exception:
+                pass
         kaggle_sync_defs = build_in_vm_sync_snippet(project_name, drive_tok)
         kaggle_env = 'os.environ["COLAB_ULTRA_KAGGLE"] = "1"\n'
         if drive_tok:
@@ -587,8 +597,16 @@ def cmd_exec(args):
         )
 
         proj_local_dir = os.path.join(local_hub, project_name) if (local_hub and project_name) else None
+        last_drive_tok = [drive_tok]
 
         def _live_sync_tick():
+            try:
+                fresh = get_short_lived_drive_token()
+                if fresh and fresh != last_drive_tok[0]:
+                    jupyter_put_bytes(p_url, "", "/content/.cu_drive_token", fresh.encode("utf-8"), timeout=15)
+                    last_drive_tok[0] = fresh
+            except Exception:
+                pass
             if proj_local_dir:
                 pull_live_tarball_to_local(p_url, "/content/_cu_live_runs.tar.gz", proj_local_dir)
 
@@ -599,7 +617,7 @@ def cmd_exec(args):
             timeout=float(timeout_sec),
             stream_stdout=not getattr(args, "json", False),
             stream_to_stderr=bool(getattr(args, "json", False)),
-            on_periodic_tick=_live_sync_tick if proj_local_dir else None,
+            on_periodic_tick=_live_sync_tick,
             tick_interval_sec=20.0,
         )
         if proj_local_dir:
@@ -608,6 +626,11 @@ def cmd_exec(args):
         return
 
     drive_tok = get_short_lived_drive_token()
+    if project_name:
+        proj_prelude += (
+            'if not os.path.isfile("/content/drive/MyDrive/ColabUltra/scripts/cu_remote/__init__.py"):\n'
+            + indent(kaggle_runtime_code(), "    ")
+        )
     wrapped_code = _job_source(
         user_code, script_label, task_label, proj_prelude, hf_token=hf_token, drive_token=drive_tok,
     )

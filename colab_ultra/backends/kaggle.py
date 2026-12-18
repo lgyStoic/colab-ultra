@@ -18,6 +18,7 @@ import io
 import json
 import os
 import re
+import ssl
 import tarfile
 import time
 from datetime import datetime, timezone
@@ -51,7 +52,7 @@ def is_kaggle_gpu_spec(gpu_choice: str, force_kaggle: bool = False) -> bool:
     if force_kaggle:
         return True
     g = (gpu_choice or "").strip().upper().replace("-", "").replace("_", "").replace(" ", "")
-    return g in ("T4X2", "2XT4", "DUALT4", "KAGGLE", "KAGGLET4", "P100")
+    return g in ("T4X2", "2XT4", "DUALT4", "KAGGLE", "KAGGLET4", "P100", "KAGGLECPU")
 
 
 def load_kaggle_token() -> str | None:
@@ -92,6 +93,53 @@ def _kaggle_headers(token: str | None = None) -> dict:
     }
 
 
+def _is_kaggle_tls_eof(exc: BaseException) -> bool:
+    """Inspect wrapped TLS errors, giving certificate failures precedence."""
+    pending = [exc]
+    seen = set()
+    found_eof = False
+    while pending:
+        item = pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, ssl.SSLCertVerificationError):
+            return False
+        message = str(item).upper()
+        if "CERTIFICATE_VERIFY_FAILED" in message or "CERTIFICATE VERIFY FAILED" in message:
+            return False
+        if (isinstance(item, ssl.SSLEOFError) or
+                "UNEXPECTED_EOF_WHILE_READING" in message or
+                "EOF OCCURRED IN VIOLATION OF PROTOCOL" in message):
+            found_eof = True
+        links = (item.__cause__, item.__context__, getattr(item, "reason", None), *item.args)
+        pending.extend(link for link in links if isinstance(link, BaseException))
+    return found_eof
+
+
+def _kaggle_post(path_or_url, payload, *, headers=None, timeout=15.0, max_attempts=3):
+    """Retry transient REST failures and return the final response for status handling."""
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be positive")
+    url = path_or_url
+    if not url.startswith(("https://", "http://")):
+        url = f"{KAGGLE_API_BASE}/{url.lstrip('/')}"
+    if headers is None:
+        headers = _kaggle_headers()
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            if isinstance(exc, requests.exceptions.SSLError) and not _is_kaggle_tls_eof(exc):
+                raise
+            if attempt == max_attempts:
+                raise
+        else:
+            if response.status_code not in (502, 503, 504) or attempt == max_attempts:
+                return response
+        time.sleep(2.0 ** (attempt - 1))
+
+
 def _parse_proto_seconds(val) -> float:
     if val is None:
         return 0.0
@@ -114,11 +162,12 @@ def get_kaggle_quota(timeout: float = 8.0, cache_path: str | os.PathLike | None 
     if not tok:
         return {"configured": False}
     try:
-        resp = requests.post(
-            f"{KAGGLE_API_BASE}/kernels.KernelsApiService/GetAcceleratorQuotaStatistics",
+        resp = _kaggle_post(
+            "kernels.KernelsApiService/GetAcceleratorQuotaStatistics",
+            {},
             headers=_kaggle_headers(tok),
-            json={},
             timeout=timeout,
+            max_attempts=2,
         )
         resp.raise_for_status()
         data = resp.json() or {}
@@ -181,11 +230,9 @@ def resolve_carrier_slug(cfg: dict) -> str:
     if slug and "/" in slug:
         return slug
 
-    resp = requests.post(
-        f"{KAGGLE_API_BASE}/kernels.KernelsApiService/ListKernels",
-        headers=_kaggle_headers(),
-        json={"mine": True, "pageSize": 30},
-        timeout=15,
+    resp = _kaggle_post(
+        "kernels.KernelsApiService/ListKernels",
+        {"mine": True, "pageSize": 30},
     )
     resp.raise_for_status()
     kernels = (resp.json() or {}).get("kernels") or []
@@ -278,14 +325,23 @@ def _should_skip(name: str) -> bool:
     return name in _IGNORE_NAMES or name.startswith("._")
 
 
-def sync_project_to_kaggle(proxy_url: str, project_name: str, local_hub: str | None, max_inline_mb: float = 80.0):
+def sync_project_to_kaggle(
+    proxy_url: str,
+    project_name: str,
+    local_hub: str | None,
+    max_inline_mb: float = 80.0,
+    max_chunk_mb: float = 16.0,
+):
     """
     Ensure `/content/drive/MyDrive/ColabUltra/<project>/{code,models,data,runs}` exists on Kaggle,
-    incrementally sync local `code/` (and small/medium `data/` files) into the container,
-    and if Drive OAuth is active, sync any large cloud `models/` & `data/` directly from Google Drive.
+    incrementally sync local `code/` (and small/medium `data/` files when Drive OAuth is inactive)
+    into the container in size-bounded chunks, and if Drive OAuth is active, sync `models/` & `data/`
+    directly from Google Drive.
     """
     if not project_name:
         return
+
+    drive_tok = get_short_lived_drive_token()
 
     # 1. Fetch existing remote inbound manifest so unchanged files aren't re-uploaded
     remote_manifest_bytes = jupyter_get_bytes(
@@ -299,12 +355,14 @@ def sync_project_to_kaggle(proxy_url: str, project_name: str, local_hub: str | N
             remote_manifest = {}
 
     new_manifest = dict(remote_manifest)
-    changed_files: list[tuple[str, str]] = []  # (abs_local_path, rel_inside_project)
+    changed_files: list[tuple[str, str, int]] = []  # (abs_local_path, rel_inside_project, size_bytes)
     max_bytes = int(max_inline_mb * 1024 * 1024)
+    chunk_bytes = max(1, int(max_chunk_mb * 1024 * 1024))
+    inline_subs = ("code",) if drive_tok else ("code", "data")
 
     if local_hub:
         proj_local = os.path.join(local_hub, project_name)
-        for sub in ("code", "data"):
+        for sub in inline_subs:
             sub_dir = os.path.join(proj_local, sub)
             if not os.path.isdir(sub_dir):
                 continue
@@ -323,35 +381,52 @@ def sync_project_to_kaggle(proxy_url: str, project_name: str, local_hub: str | N
                     rel_p = os.path.relpath(abs_p, proj_local).replace(os.sep, "/")
                     sig = f"{st.st_size}:{int(st.st_mtime)}"
                     if remote_manifest.get(rel_p) != sig:
-                        changed_files.append((abs_p, rel_p))
+                        changed_files.append((abs_p, rel_p, st.st_size))
                         new_manifest[rel_p] = sig
 
-    has_tar = False
+    uploaded_tars: list[str] = []
     if changed_files:
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-            for abs_p, rel_p in changed_files:
-                tf.add(abs_p, arcname=rel_p)
-            man_bytes = json.dumps(new_manifest).encode("utf-8")
-            ti = tarfile.TarInfo(name="_cu_in_manifest.json")
-            ti.size = len(man_bytes)
-            ti.mtime = int(time.time())
-            tf.addfile(ti, io.BytesIO(man_bytes))
-        jupyter_put_bytes(proxy_url, "", "/content/_cu_sync_in.tar.gz", buf.getvalue(), timeout=90)
-        has_tar = True
+        chunks: list[list[tuple[str, str, int]]] = []
+        cur_chunk: list[tuple[str, str, int]] = []
+        cur_bytes = 0
+        for item in changed_files:
+            if cur_chunk and cur_bytes + item[2] > chunk_bytes:
+                chunks.append(cur_chunk)
+                cur_chunk = []
+                cur_bytes = 0
+            cur_chunk.append(item)
+            cur_bytes += item[2]
+        if cur_chunk:
+            chunks.append(cur_chunk)
 
-    drive_tok = get_short_lived_drive_token()
+        for idx, chunk in enumerate(chunks):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                for abs_p, rel_p, _ in chunk:
+                    tf.add(abs_p, arcname=rel_p)
+                if idx == len(chunks) - 1:
+                    man_bytes = json.dumps(new_manifest).encode("utf-8")
+                    ti = tarfile.TarInfo(name="_cu_in_manifest.json")
+                    ti.size = len(man_bytes)
+                    ti.mtime = int(time.time())
+                    tf.addfile(ti, io.BytesIO(man_bytes))
+            remote_tar = f"/content/_cu_sync_in_{idx}.tar.gz"
+            jupyter_put_bytes(proxy_url, "", remote_tar, buf.getvalue(), timeout=90)
+            uploaded_tars.append(remote_tar)
+
     unpack_code = f"""
 import os, tarfile
 _proj = '/content/drive/MyDrive/ColabUltra/{project_name}'
 for _s in ('code', 'models', 'data', 'runs'):
     os.makedirs(f'{{_proj}}/{{_s}}', exist_ok=True)
-if {has_tar!r} and os.path.isfile('/content/_cu_sync_in.tar.gz'):
-    with tarfile.open('/content/_cu_sync_in.tar.gz', 'r:gz') as _tf:
-        _tf.extractall(_proj)
-    os.remove('/content/_cu_sync_in.tar.gz')
+for _tar in {uploaded_tars!r}:
+    if os.path.isfile(_tar):
+        with tarfile.open(_tar, 'r:gz') as _tf:
+            _tf.extractall(_proj)
+        os.remove(_tar)
 """
     if drive_tok:
+        drive_pull_subs = ("models",) if os.environ.get("COLAB_ULTRA_LAZY_DATA") == "1" else ("models", "data")
         # Also pull any large files in MyDrive/ColabUltra/<project>/{models,data} directly from Google Drive v3 API
         unpack_code += f"""
 _dtok = {drive_tok!r}
@@ -393,7 +468,7 @@ try:
     _cu_id = _find_folder('root', 'ColabUltra')
     _pj_id = _find_folder(_cu_id, {project_name!r}) if _cu_id else None
     if _pj_id:
-        for _sub in ('models', 'data'):
+        for _sub in {drive_pull_subs!r}:
             _sid = _find_folder(_pj_id, _sub)
             if _sid:
                 _sync_down_folder(_sid, f'{{_proj}}/{{_sub}}')
@@ -620,7 +695,7 @@ def spin_up_kaggle_session(
     quiet: bool = False,
     console=None,
 ) -> dict:
-    """Provision a Kaggle T4x2 interactive session and initialize `/content/drive/MyDrive/ColabUltra`."""
+    """Provision a Kaggle interactive session and initialize `/content/drive/MyDrive/ColabUltra`."""
     sessions = _load_kaggle_sessions()
     existing = sessions.get(session_name)
     if existing and existing.get("proxy_url"):
@@ -629,13 +704,17 @@ def spin_up_kaggle_session(
                 console.print(f"♻️ [green]复用已在运行的 Kaggle 免费双卡会话 ({session_name}, sid={existing['session_id']})[/green]")
             return existing
 
-    g_norm = (gpu_choice or "T4X2").upper().replace("-", "").replace("_", "")
-    if g_norm == "P100":
+    g_norm = (gpu_choice or "T4X2").strip().upper().replace("-", "").replace("_", "").replace(" ", "")
+    if g_norm in ("CPU", "NONE", "OFF", "KAGGLECPU"):
+        machine_shape = None
+        acc_label = "CPU"
+        shape_label = "4vCPU-30GB (Free)"
+    elif g_norm == "P100":
         machine_shape = "NvidiaTeslaP100"
         acc_label = "P100"
         shape_label = "1xP100-16GB (Free)"
     elif g_norm in ("TPU", "V5E8", "V38"):
-        machine_shape = "Tpu1VmV38"
+        machine_shape = "TpuV5E8"
         acc_label = "TPU-v5e8"
         shape_label = "TPU-20h/wk (Free)"
     else:
@@ -648,16 +727,18 @@ def spin_up_kaggle_session(
         console.print(f"⚡ [bold cyan]正在启动 Kaggle 免费 {acc_label} ({shape_label}) 实例 ({session_name}, 0 CU/h)...[/bold cyan]")
 
     hdrs = _kaggle_headers()
-    resp = requests.post(
-        f"{KAGGLE_API_BASE}/kernels.KernelsApiService/CreateKernelSession",
+    payload = {
+        "slug": slug,
+        "language": "python",
+        "kernelType": "notebook",
+        "enableInternet": True,
+    }
+    if machine_shape:
+        payload["machineShape"] = machine_shape
+    resp = _kaggle_post(
+        "kernels.KernelsApiService/CreateKernelSession",
+        payload,
         headers=hdrs,
-        json={
-            "slug": slug,
-            "language": "python",
-            "kernelType": "notebook",
-            "machineShape": machine_shape,
-            "enableInternet": True,
-        },
         timeout=25,
     )
     resp.raise_for_status()
@@ -680,26 +761,30 @@ def spin_up_kaggle_session(
     }
     _save_kaggle_sessions(sessions)
 
+    last_metadata = None
     for _ in range(60):
         if op.get("done"):
             break
         time.sleep(3.0)
-        r2 = requests.post(
-            f"{KAGGLE_API_BASE}/common.OperationsService/GetOperation",
+        r2 = _kaggle_post(
+            "common.OperationsService/GetOperation",
+            {"name": op_name},
             headers=hdrs,
-            json={"name": op_name},
-            timeout=15,
         )
         r2.raise_for_status()
         op = r2.json()
+        if op.get("metadata") is not None:
+            last_metadata = op["metadata"]
 
     if not op.get("done") or op.get("error"):
         err = op.get("error") or "Timed out waiting for CreateKernelSession"
+        if not op.get("done") and last_metadata is not None:
+            err = f"{err} (metadata={last_metadata})"
         try:
-            requests.post(
-                f"{KAGGLE_API_BASE}/kernels.KernelsApiService/CancelKernelSession",
+            _kaggle_post(
+                "kernels.KernelsApiService/CancelKernelSession",
+                {"kernelSessionId": sid},
                 headers=hdrs,
-                json={"kernelSessionId": sid},
                 timeout=10,
             )
         except Exception:
@@ -819,7 +904,15 @@ def list_active_kaggle_vms(probe_local_path: str = "", auto_deploy: bool = True)
         if not p_url:
             continue
 
-        kernels = jupyter_get_kernels(p_url, "", timeout=8.0)
+        try:
+            kernels = jupyter_get_kernels(p_url, "", timeout=8.0, strict=True)
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code in (404, 410):
+                forget_kaggle_session({**info, "name": s_name})
+            continue
+        except Exception:
+            # Preserve the registry when the proxy's status cannot be established.
+            continue
         if kernels is None:
             # A failed proxy check does not establish that billing stopped.
             continue
@@ -863,8 +956,7 @@ def shut_down_kaggle_session(vm: dict, local_hub: str | None = None, flush_outpu
 
     if not sid:
         raise ValueError(f"Missing Kaggle session ID for {vm['name']}")
-    response = requests.post(f"{KAGGLE_API_BASE}/kernels.KernelsApiService/CancelKernelSession",
-                             headers=_kaggle_headers(), json={"kernelSessionId": int(sid)}, timeout=15)
+    response = _kaggle_post("kernels.KernelsApiService/CancelKernelSession", {"kernelSessionId": int(sid)})
     if response.status_code != 404:
         response.raise_for_status()
     return True
@@ -882,8 +974,11 @@ def kaggle_active(vm):
         return True
     # Interrupted creations have a carrier slug but may lack a proxy.
     owner, slug = vm["slug"].split("/", 1)
-    response = requests.post(f"{KAGGLE_API_BASE}/kernels.KernelsApiService/GetKernelSessionStatus",
-                             headers=_kaggle_headers(), json={"userName": owner, "kernelSlug": slug}, timeout=10)
+    response = _kaggle_post(
+        "kernels.KernelsApiService/GetKernelSessionStatus",
+        {"userName": owner, "kernelSlug": slug},
+        timeout=10,
+    )
     response.raise_for_status()
     status = response.json().get("status", "QUEUED")
     return str(status).upper() not in {"2", "3", "5", "COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED"}

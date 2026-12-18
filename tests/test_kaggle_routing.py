@@ -105,8 +105,9 @@ def test_explicit_kaggle_overrides_automatic_t4_requirements():
     assert choose("dual-T4", token_present=False, quota=None) == (True, None)
 
 
-def test_cpu_or_tpu_ignores_explicit_kaggle():
-    assert choose("T4x2", is_cpu_or_tpu=True, force_kaggle=True) == (False, None)
+def test_explicit_kaggle_allows_cpu_or_tpu_while_default_stays_colab():
+    assert choose("T4x2", is_cpu_or_tpu=True, force_kaggle=True) == (True, None)
+    assert choose("T4x2", is_cpu_or_tpu=True, force_kaggle=False) == (False, None)
 
 
 @pytest.fixture
