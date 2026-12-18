@@ -135,6 +135,58 @@ def test_setup_drive_hub_reports_capacity(monkeypatch, capsys, has_quota):
         statvfs.assert_called_once_with(workflow.DRIVE_MOUNT)
 
 
+@pytest.mark.parametrize(("restore", "speedtest"), [(False, False), (True, False), (False, True), (True, True)])
+def test_setup_drive_hub_optional_startup_work(monkeypatch, tmp_path, capsys, restore, speedtest):
+    workflow = init_20tb_drive
+    hub = tmp_path / "ColabUltra"
+    latest = hub / "emergency_backups" / "latest_root_files"
+    latest.mkdir(parents=True)
+    (latest / "rescued.py").write_text("pass")
+    existing = hub / "scripts"
+    existing.mkdir()
+    monkeypatch.setattr(workflow, "MY_DRIVE", str(tmp_path))
+    monkeypatch.setattr(workflow, "HUB_ROOT", str(hub))
+    monkeypatch.setattr(workflow, "_CU_DRIVE_QUOTA", CAPACITY, raising=False)
+    env = {}
+    if restore:
+        env["COLAB_ULTRA_RESTORE_ROOT_FILES"] = "1"
+    if speedtest:
+        env["COLAB_ULTRA_DRIVE_SPEEDTEST"] = "1"
+    real_os = workflow.os
+    # Redirect the workflow's /content paths to the temporary VM filesystem.
+    content = tmp_path / "content"
+    content.mkdir()
+
+    def join(path, *parts):
+        return real_os.path.join(str(content) if path == "/content" else path, *parts)
+
+    def open_file(path, mode):
+        if path == "/content/.ultra_env.sh":
+            path = content / ".ultra_env.sh"
+        return open(path, mode)
+
+    fake_os = SimpleNamespace(
+        path=SimpleNamespace(join=join, isdir=real_os.path.isdir, exists=real_os.path.exists,
+                             islink=real_os.path.islink, isfile=real_os.path.isfile),
+        environ=env, makedirs=Mock(wraps=real_os.makedirs), symlink=real_os.symlink,
+        listdir=Mock(wraps=real_os.listdir), fsync=Mock(), remove=Mock(wraps=real_os.remove),
+    )
+    monkeypatch.setattr(workflow, "os", fake_os)
+    monkeypatch.setattr(workflow, "open", Mock(side_effect=open_file), raising=False)
+
+    assert workflow.setup_drive_hub()
+    output = capsys.readouterr().out
+    assert str(existing) not in [call.args[0] for call in fake_os.makedirs.call_args_list]
+    assert (hub / "outputs" / "images").is_dir()
+    assert (content / "rescued.py").is_file() is restore
+    assert fake_os.listdir.call_count == int(restore)
+    assert ("♻️ 已自动恢复" in output) is restore
+    assert fake_os.fsync.call_count == int(speedtest)
+    assert fake_os.remove.call_count == int(speedtest)
+    assert ("⚡ 云盘内网写入实测速率" in output) is speedtest
+    assert not (hub / ".speedtest.tmp").exists()
+
+
 @pytest.mark.parametrize("mounted", [True, False])
 def test_inspect_all_vms_drive_capacity(monkeypatch, tmp_path, mounted):
     ccu = SimpleNamespace(paid_compute_units_balance=20.0, consumption_rate_hourly=0.0)

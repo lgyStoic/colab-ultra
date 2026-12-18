@@ -416,3 +416,73 @@ def test_cmd_exec_forwards_local_hf_token(tmp_path, monkeypatch, local_job, prov
 
     cli.main(["exec", 'assert os.environ["HF_TOKEN"] == "hf_test_cached"'])
     assert "HF_TOKEN" not in os.environ
+
+
+@pytest.mark.parametrize("mounted", [False, True], ids=["no-drive", "fuse"])
+def test_colab_project_exec_bootstraps_missing_runtime(tmp_path, monkeypatch, mounted):
+    package = tmp_path / "drive/MyDrive/ColabUltra/scripts/cu_remote"
+    if mounted:
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("# synced package")
+        (package / "stage.py").write_text("marker = 'synced'")
+        (package / "vram_policy.py").touch()
+
+    def run_job(_args, source):
+        job = tmp_path / "job.py"
+        job.write_text(source.replace("/content/", str(tmp_path) + "/"), encoding="utf-8")
+        result = subprocess.run([sys.executable, "-B", str(job)], capture_output=True, text=True, check=True)
+        return result.returncode, result.stdout, result.stderr
+
+    monkeypatch.setenv("COLAB_ULTRA_EXEC_LOG", str(tmp_path / "exec.log"))
+    monkeypatch.delenv("DRIVE_ACCESS_TOKEN", raising=False)
+    monkeypatch.setattr(session, "_load_kaggle_sessions", lambda: {})
+    monkeypatch.setattr(session, "_load_local_hf_token", lambda: None)
+    monkeypatch.setattr(session, "get_short_lived_drive_token", lambda: "drive-token")
+    monkeypatch.setattr(session, "run_detached", run_job)
+    cli.main(["exec", "--project", "demo", """
+import fast_stage_nvme
+assert os.getcwd().endswith("/ColabUltra/demo/code")
+assert os.environ["DRIVE_ACCESS_TOKEN"] == "drive-token"
+"""])
+
+    if mounted:
+        assert (package / "__init__.py").read_text() == "# synced package"
+        assert (package / "stage.py").read_text() == "marker = 'synced'"
+    else:
+        for name in ("__init__.py", "stage.py", "vram_policy.py", "recipe.py"):
+            assert (package / name).is_file()
+
+
+@pytest.mark.parametrize("json_mode", [False, True])
+def test_colab_up_no_drive_reads_probe_only_for_json(monkeypatch, json_mode):
+    vm = {"name": "l4", "proxy_url": "url", "proxy_token": "token"}
+    monkeypatch.setattr(session, "load_config", lambda: {})
+    monkeypatch.setattr(session, "resolve_colab_bin", lambda: "colab")
+    monkeypatch.setattr(session, "colab_state", SimpleNamespace(sync_sessions=lambda: ({}, [])))
+    monkeypatch.setattr(session, "_load_kaggle_sessions", lambda: {})
+    monkeypatch.setattr(session, "inspect_all_vms", lambda: (None, [vm]))
+    for name in ("_record_starts", "render_dashboard", "sync_dashboard_json"):
+        monkeypatch.setattr(session, name, Mock())
+    monkeypatch.setattr(session, "build_agent_status_payload", lambda *_: {})
+    start = Mock()
+    mount = Mock()
+    upload = Mock()
+    probe = Mock()
+    telemetry = Mock(return_value={"gpu": "L4"})
+    monkeypatch.setattr(session.subprocess, "check_call", start)
+    monkeypatch.setattr(session, "initialize_drive", mount)
+    monkeypatch.setattr(session, "upload_file_to_vm", upload)
+    monkeypatch.setattr(session, "start_remote_probe_via_runtime", probe)
+    monkeypatch.setattr(session, "fetch_vm_telemetry", telemetry)
+
+    cli.main(["up", "-s", "l4", "--gpu", "L4", "--no-drive", *(["--json"] if json_mode else [])])
+
+    assert start.call_args.args[0] == ["colab", "--auth", "adc", "new", "-s", "l4", "--gpu", "L4"]
+    mount.assert_not_called()
+    upload.assert_called_once_with("url", "token", session.PROBE_LOCAL_PATH, "content/.colab_probe.py")
+    probe.assert_called_once_with("url", "token")
+    if json_mode:
+        telemetry.assert_called_once_with("url", "token", auto_deploy=False)
+        assert vm["telemetry"] == {"gpu": "L4"}
+    else:
+        telemetry.assert_not_called()

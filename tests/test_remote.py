@@ -287,7 +287,7 @@ def test_sync_remote_syncs_bundled_h3_infer_by_default(tmp_path, monkeypatch):
     scripts = staging.sync_remote(tmp_path).parent
     source = ROOT / "engines" / "h3_infer"
     target = scripts / "h3_infer"
-    sync_tree.assert_called_with(source, target, scripts, prune_stale=True)
+    sync_tree.assert_any_call(source, target, scripts, prune_stale=True)
     assert (target / "models" / "dit.py").read_bytes() == (source / "models" / "dit.py").read_bytes()
 
 

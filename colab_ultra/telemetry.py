@@ -91,8 +91,15 @@ def fetch_vm_telemetry(proxy_url: str, proxy_token: str, auto_deploy: bool = Tru
 
 def inspect_all_vms():
     """Query account CCU info and all active VMs (both Colab and Kaggle Free T4x2) with full hardware telemetry."""
-    ccu = colab_state.client.get_consumption_user_info()
-    local_sessions, assignments = colab_state.sync_sessions()
+    try:
+        ccu = colab_state.client.get_consumption_user_info()
+        colab_state._sessions = None
+        local_sessions, assignments = colab_state.sync_sessions()
+    except Exception:
+        colab_state._client = None
+        colab_state._sessions = None
+        ccu = colab_state.client.get_consumption_user_info()
+        local_sessions, assignments = colab_state.sync_sessions()
     name_by_endpoint = {s.endpoint: s.name for s in local_sessions.values()}
 
     vms = []

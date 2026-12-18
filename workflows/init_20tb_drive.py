@@ -2,12 +2,11 @@
 """
 Scenario 3: 20 TB Google Drive AI Hub Initializer (云端永久母舰目录与缓存配置)
 Run inside Colab VM (after drive is mounted at /content/drive) to:
-1. Verify 20 TB Google Drive capacity & speed.
+1. Report Google Drive capacity and optionally measure write speed.
 2. Create standardized permanent directories under /content/drive/MyDrive/ColabUltra/.
 3. Redirect HuggingFace (HF_HOME) and PyTorch (TORCH_HOME) caches to the 20 TB Drive
    so any model downloaded once is permanently preserved across all future VMs.
 """
-import json
 import os
 import time
 
@@ -57,7 +56,8 @@ def setup_drive_hub():
 
     for sub in DIRS:
         full_path = os.path.join(HUB_ROOT, sub)
-        os.makedirs(full_path, exist_ok=True)
+        if not os.path.isdir(full_path):
+            os.makedirs(full_path, exist_ok=True)
         print(f"📁 已就绪目录: {full_path}")
 
     # Symlink /content/workspace and /content/outputs directly to 20TB Drive so nothing is ever lost on shutdown
@@ -70,7 +70,7 @@ def setup_drive_hub():
 
     # Restore any loose root files (/content/*.py, *.ipynb, *.json, *.log) rescued from previous session
     latest_rescue_dir = os.path.join(HUB_ROOT, "emergency_backups", "latest_root_files")
-    if os.path.isdir(latest_rescue_dir):
+    if os.environ.get("COLAB_ULTRA_RESTORE_ROOT_FILES") == "1" and os.path.isdir(latest_rescue_dir):
         import shutil
         restored = []
         for fname in os.listdir(latest_rescue_dir):
@@ -101,19 +101,18 @@ def setup_drive_hub():
     #     import subprocess, sys
     #     ...
 
-    # Quick internal network write/read speed test to Google Drive
-    test_file = os.path.join(HUB_ROOT, ".speedtest.tmp")
-    payload = b"0" * (32 * 1024 * 1024)  # 32 MB
-    t0 = time.perf_counter()
-    with open(test_file, "wb") as f:
-        f.write(payload)
-        f.flush()
-        os.fsync(f.fileno())
-    write_mb_s = 32.0 / max(0.001, time.perf_counter() - t0)
-    os.remove(test_file)
-
     print("-" * 60)
-    print(f"⚡ 云盘内网写入实测速率: {write_mb_s:.1f} MB/s")
+    if os.environ.get("COLAB_ULTRA_DRIVE_SPEEDTEST") == "1":
+        test_file = os.path.join(HUB_ROOT, ".speedtest.tmp")
+        payload = b"0" * (32 * 1024 * 1024)  # 32 MB
+        t0 = time.perf_counter()
+        with open(test_file, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        write_mb_s = 32.0 / max(0.001, time.perf_counter() - t0)
+        os.remove(test_file)
+        print(f"⚡ 云盘内网写入实测速率: {write_mb_s:.1f} MB/s")
     print(f"🔗 HF_HOME 已重定向至: {env_vars['HF_HOME']}")
     print("🎉 20TB 云端母舰初始化完毕！所有下载的模型将永久保留在云盘中。")
     print("=" * 60)

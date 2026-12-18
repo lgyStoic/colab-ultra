@@ -23,12 +23,25 @@ def runtime_files():
     return _python_files(RUNTIME)
 
 
+def _shared_ops_source():
+    env = os.environ.get("SHARED_OPS_SOURCE")
+    return Path(env) if env else Path(__file__).resolve().parents[1] / "engines" / "shared_ops"
+
+
+def _seedvr2_source():
+    return Path(os.getenv("SEEDVR2_INFER_SOURCE") or Path(__file__).resolve().parents[1] / "engines/seedvr2_infer")
+
+
 def kaggle_runtime_code():
-    """Materialize the same runtime in Kaggle's emulated Drive before execution."""
-    sources = {str(p.relative_to(RUNTIME)): p.read_bytes() for p in runtime_files()}
+    """Materialize the runtime and shared operators on Kaggle's emulated Drive."""
+    sources = {f"cu_remote/{p.relative_to(RUNTIME).as_posix()}": p.read_bytes() for p in runtime_files()}
+    for name, source in (("shared_ops", _shared_ops_source()), ("seedvr2_infer", _seedvr2_source())):
+        if (source / "__init__.py").is_file():
+            sources.update({f"{name}/{p.relative_to(source).as_posix()}": p.read_bytes()
+                            for p in _python_files(source)})
     return f"""
 from pathlib import Path
-_cu_root = Path("/content/drive/MyDrive/ColabUltra/scripts/cu_remote")
+_cu_root = Path("/content/drive/MyDrive/ColabUltra/scripts")
 for _name, _content in {sources!r}.items():
     _path = _cu_root / _name
     _path.parent.mkdir(parents=True, exist_ok=True)
@@ -61,19 +74,29 @@ def _sync_python_tree(source: Path, target: Path, temp_parent: Path, *, prune_st
 
 
 def sync_remote(hub=None):
-    """Publish and verify the runtime and the optional standalone H3 library."""
+    """Publish and verify the runtime and optional standalone inference libraries."""
     scripts = scripts_target(hub)
     target = scripts / "cu_remote"
-    required = {"__init__.py", "stage.py", "vram_policy.py", "models.py"}
+    required = {"__init__.py", "stage.py", "vram_policy.py", "models.py", "shards.py", "pipeline.py", "shard_worker.py"}
     if not required.issubset(p.relative_to(RUNTIME).as_posix() for p in runtime_files()):
         raise FileNotFoundError(f"Incomplete runtime in {RUNTIME}")
-    _sync_python_tree(RUNTIME, target, scripts)
+    _sync_python_tree(RUNTIME, target, scripts, prune_stale=True)
     for name in ("fast_stage_nvme.py", "vram_policy.py"):
         (scripts / name).unlink(missing_ok=True)
+    shared_ops_source = _shared_ops_source()
+    if (shared_ops_source / "__init__.py").is_file():
+        _sync_python_tree(shared_ops_source, scripts / "shared_ops", scripts, prune_stale=True)
+    env = os.environ.get("QWEN21_INFER_SOURCE")
+    qwen21_source = Path(env) if env else Path(__file__).resolve().parents[1] / "engines" / "qwen21_infer"
+    if qwen21_source.is_dir() and (qwen21_source / "__init__.py").is_file():
+        _sync_python_tree(qwen21_source, scripts / "qwen21_infer", scripts, prune_stale=True)
     env = os.environ.get("H3_INFER_SOURCE")
     h3_source = Path(env) if env else Path(__file__).resolve().parents[1] / "engines" / "h3_infer"
     if h3_source.is_dir() and (h3_source / "__init__.py").is_file():
         _sync_python_tree(h3_source, scripts / "h3_infer", scripts, prune_stale=True)
+    seedvr2_source = _seedvr2_source()
+    if (seedvr2_source / "__init__.py").is_file():
+        _sync_python_tree(seedvr2_source, scripts / "seedvr2_infer", scripts, prune_stale=True)
     return target
 
 

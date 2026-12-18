@@ -25,7 +25,7 @@ from colab_ultra.config import (
 from colab_ultra.dashboard import add_dashboard_parser, cmd_dashboard
 from colab_ultra.drive import detect_local_drive_hub
 from colab_ultra.models_cli import add_models_parser, cmd_models
-from colab_ultra.queue_cli import add_queue_parser, cmd_queue
+from colab_ultra.shard_cli import add_shard_parser, cmd_shard
 from colab_ultra.remote import hardware
 from colab_ultra.ssh_cli import add_ssh_parser, cmd_ssh
 from colab_ultra.session import (
@@ -283,7 +283,7 @@ def build_parser():
 
     sub.add_parser("sync-remote", help="同步 cu_remote 运行库到本地 Google Drive")
     add_models_parser(sub)
-    add_queue_parser(sub)
+    add_shard_parser(sub)
     add_dashboard_parser(sub)
     logs = sub.add_parser("logs", help="读取会话最近一次 exec 的远端日志")
     logs.add_argument("-s", "--session", default="ultra", help="会话名称 (默认 ultra)")
@@ -324,8 +324,8 @@ def main(argv=None):
         cmd_logs(args)
     elif args.cmd == "models":
         cmd_models(args)
-    elif args.cmd == "queue":
-        cmd_queue(args)
+    elif args.cmd == "shard":
+        cmd_shard(args)
     elif args.cmd == "dashboard":
         cmd_dashboard(args)
     elif args.cmd == "specs":
