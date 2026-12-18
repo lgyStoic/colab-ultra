@@ -23,11 +23,11 @@ from h3_infer.ops import (
     rotate_activation,
     rotate_weight,
 )
-from h3_infer.ops import quant as quant_ops
 from h3_infer.pipeline import MiniMaxH3ImagePipeline
 from h3_infer.runtime.compile import run_block
 from h3_infer.runtime.loader import inspect_comfy_checkpoint, load_safetensors
 from h3_infer.runtime.offload import AsyncBlockOffloader
+from shared_ops import convrot as quant_ops
 
 from test_optimizations import torch_compile_discovery
 
@@ -50,6 +50,28 @@ def test_regular_hadamard(size):
     assert torch.equal(h, h.T)
     assert torch.equal(h @ h.T, torch.eye(size))
     assert torch.equal(h @ h, torch.eye(size))
+
+
+@pytest.mark.parametrize("size", [4, 16, 64, 256])
+def test_h4_butterfly_matches_dense(size):
+    rotate = quant_ops.h4_butterfly_rotate
+    torch.testing.assert_close(rotate(torch.eye(size), size), build_regular_hadamard(size), rtol=0, atol=0)
+    x = torch.randn(4, 3 * size, 2, generator=torch.Generator().manual_seed(71)).transpose(1, 2)
+    torch.testing.assert_close(rotate(x, size), rotate_activation(x, size), rtol=0, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("size", [4, 16, 64, 256])
+@pytest.mark.parametrize("width", [768, 16640])
+def test_fused_h4_quantize_nearest_even(size, width):
+    pytest.importorskip("triton")
+    rotated = torch.zeros(2, width, device="cuda")
+    rotated[1, :4] = torch.tensor([2.5, 3.5, -2.5, -3.5], device="cuda")
+    rotated[1, -1] = 127  # Row scale must include the final group.
+    x = quant_ops.h4_butterfly_rotate(rotated, size)
+    packed, scale = quant_ops._triton_convrot_quantize_rowwise(x, size)
+    torch.testing.assert_close(packed, rotated.round().to(torch.int8), atol=0, rtol=0)
+    torch.testing.assert_close(scale, x.new_tensor([1e-12, 1.]), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("size", [0, 2, 8, 15, 128])
@@ -154,7 +176,10 @@ def test_triton_int8_linear_matches_eager(dtype, k, n, has_bias, convrot):
     ):
         for m in (1, 5, 16, 17, 64, 129):
             x = torch.randn(1, k, m, device="cuda", generator=generator).to(dtype).transpose(-1, -2)
-            expected = int8_convrot_linear(x, weight_i8, scales, bias, convrot=convrot, hadamard=h)
+            # Dense GEMM and H4 can land on opposite sides of an INT8 half-step.
+            # Use the specified butterfly's FP32 summation order for exact quantized parity.
+            rotated = quant_ops.h4_butterfly_rotate(x, 256) if convrot else x
+            expected = int8_convrot_linear(rotated, weight_i8, scales, bias, convrot=False, hadamard=h)
             actual = int8_convrot_linear(x, weight_i8, scales, bias, convrot=convrot)
             torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
         if k % 8 == 0 and n % 8 == 0:

@@ -1,15 +1,5 @@
 #!/usr/bin/env python3
-"""Run one H3 pipeline stage after `colab-ultra sync-remote`.
-
-Submit prompt tasks to the embed queue and run embed, dit, and vae workers
-against the same project. Configure the queues in code/pipeline_worker.json.
-Set COLAB_ULTRA_WORKER_ROLE and COLAB_ULTRA_WORKER_ID for `exec -f`, or use
---role and --worker-id when running this file directly. For Upstash REST, put
-the token in the Redis URL's userinfo. The DiT stage accepts prompts with or
-without reference images.
-Use embed_vae on Kaggle to run embed alongside a VAE worker on GPU 1,
-then start a VAE worker on GPU 0 once embed exits.
-"""
+"""H3 inference worker for Drive-backed tar shards."""
 
 from __future__ import annotations
 
@@ -29,34 +19,24 @@ import sys
 import tarfile
 import tempfile
 import time
-import traceback
 import zlib
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
-from urllib.parse import parse_qsl, unquote, urlsplit
 
 STAGE_ROLES = ("embed", "dit", "vae")
 ROLES = (*STAGE_ROLES, "embed_vae")
 WORKER_ENV_FILE = Path("/tmp/.cu_worker_env.json")
-REDIS_URL_FILE = Path("/tmp/.cu_redis_url")
 REMOTE_SCRIPTS = Path("/content/drive/MyDrive/ColabUltra/scripts")
 H3_CACHE_DIR = Path("/content/.cache/h3_infer")
 DRIVE_COMPILE_CACHE_DIR = Path("/content/drive/MyDrive/ColabUltra/.cache/h3_infer")
 _DRIVE_COMPILE_CACHE_PARTS = ("ColabUltra", ".cache", "h3_infer")
 _COMPILE_CACHE_SUBDIRS = ("triton", "inductor")
 _ACTIVE_COMPILE_CACHE: tuple[Path | None, int] = (None, 0)
-DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files"
-DRIVE_FOLDER_MIME = "application/vnd.google-apps.folder"
 DEFAULTS = {
     "run_name": "pipe_demo",
-    "embed_queue": "h3_pipe_embed",
-    "dit_queue": "h3_pipe_dit",
-    "vae_queue": "h3_pipe_vae",
-    "embeds_dir": "runs/h3_embeds_cache",
     "dit_batch_size": 4,
     "dit_variant": "bf16",
-    "reclaim_idle_ms": 300_000,
     "poll_interval_sec": 2.0,
     "drive_wait_sec": 90.0,
     "attention_backend": "auto",
@@ -143,51 +123,14 @@ def resolve_worker(role=None, worker_id=None):
     return role, worker_id
 
 
-def resolve_redis_url(code: Path) -> str:
-    value = os.environ.get("COLAB_ULTRA_REDIS_URL", "").strip()
-    if value:
-        return value
-    for path in (REDIS_URL_FILE, code / ".redis_url"):
-        try:
-            value = path.read_text(encoding="utf-8").strip()
-        except FileNotFoundError:
-            continue
-        if value:
-            return value
-    raise ValueError("Set COLAB_ULTRA_REDIS_URL, /tmp/.cu_redis_url, or code/.redis_url")
-
-
-def _redis_redactor(url):
-    secrets = {url, unquote(url)}
-    try:
-        parts = urlsplit(url)
-        secrets.add(parts.password or parts.username or "")
-        secrets.update(value for key, value in parse_qsl(parts.query)
-                       if key.lower() in {"password", "token", "auth"})
-    except ValueError:
-        pass
-    secrets.update(unquote(secret) for secret in tuple(secrets))
-    pattern = re.compile("|".join(re.escape(secret) for secret in sorted(secrets, key=len, reverse=True) if secret))
-    return lambda message: pattern.sub("[redacted]", message)
-
-
-def _safe_name(value):
-    return (isinstance(value, str) and value.strip() not in {"", ".", ".."}
-            and not any(char in "/\\" or ord(char) < 32 or ord(char) == 127 for char in value))
-
-
-def _settings(code):
-    cfg = _read_json(code / "pipeline_worker.json")
+def _settings(code, *, dry_run=False):
+    config_path = code / "pipeline_worker.json"
+    if not dry_run and not config_path.is_file() and _uses_drive_api() and (token := _drive_token()):
+        _try_download_drive_file(_Drive(token), ("ColabUltra", code.parent.name, "code", config_path.name), config_path)
+    cfg = _read_json(config_path)
     settings = {key: cfg.get(key, default) for key, default in DEFAULTS.items()}
-    names = [f"{role}_queue" for role in STAGE_ROLES]
-    for key in ("run_name", *names):
-        if not _safe_name(settings[key]):
-            raise ValueError(f"{key} must be a safe single-segment name")
-    if len({settings[key] for key in names}) != len(STAGE_ROLES):
-        raise ValueError("Stage queues must have distinct names")
-    embeds_dir = settings["embeds_dir"]
-    if not isinstance(embeds_dir, str) or not all(_safe_name(part) for part in embeds_dir.rstrip("/").split("/")):
-        raise ValueError("embeds_dir must be a safe relative path")
+    if not _safe_name(settings["run_name"]):
+        raise ValueError("Invalid run_name")
     settings["dit_batch_size"] = int(settings["dit_batch_size"])
     if settings["dit_batch_size"] < 1:
         raise ValueError("dit_batch_size must be positive")
@@ -195,7 +138,7 @@ def _settings(code):
     if dit_variant not in ("bf16", "int8_convrot"):
         raise ValueError("dit_variant must be bf16 or int8_convrot")
     settings["dit_variant"] = dit_variant
-    for key in ("reclaim_idle_ms", "height", "width", "seed_base"):
+    for key in ("height", "width", "seed_base"):
         settings[key] = int(settings[key])
     offload_layers = os.environ.get("COLAB_ULTRA_TE_OFFLOAD_LAYERS", "").strip()
     settings["te_offload_layers"] = int(offload_layers or settings["te_offload_layers"])
@@ -217,8 +160,8 @@ def _settings(code):
         if not math.isfinite(value) or value < minimum:
             raise ValueError(f"{key} must be finite and at least {minimum}")
         settings[key] = value
-    if settings["reclaim_idle_ms"] < 0 or min(settings[key] for key in ("width", "height")) < 1:
-        raise ValueError("Dimensions must be positive, reclaim_idle_ms must be nonnegative")
+    if min(settings[key] for key in ("width", "height")) < 1:
+        raise ValueError("Dimensions must be positive")
     settings["output_format"] = _output_format(settings["output_format"])
     return settings
 
@@ -247,6 +190,24 @@ def _import_remote(module):
     return importlib.import_module(f"colab_ultra.remote.{module}")
 
 
+# The same modules are deployed as cu_remote on the VM and imported from the checkout locally.
+_previous_bytecode = sys.dont_write_bytecode
+try:
+    sys.dont_write_bytecode = True
+    shard_io = _import_remote("shards")
+    shard_worker = _import_remote("shard_worker")
+    pipeline = _import_remote("pipeline")
+finally:
+    sys.dont_write_bytecode = _previous_bytecode
+DEFAULTS.update(shard_worker.DEFAULTS)
+_safe_name = shard_io.safe_name
+_atomic_output = shard_io.atomic_output
+_publish_artifact = shard_io.publish_file
+_drive_token = shard_io.drive_token
+_uses_drive_api = shard_io.uses_drive_api
+_Drive = shard_io.DriveClient
+
+
 def _pip_install(*packages):
     uv = shutil.which("uv")
     if uv and subprocess.run(
@@ -263,12 +224,6 @@ def _package_version(name):
         return importlib.metadata.version(name)
     except importlib.metadata.PackageNotFoundError:
         return ""
-
-
-def _install_redis():
-    major = re.match(r"\d+", _package_version("redis"))
-    if major is None or int(major[0]) < 5:
-        _pip_install("redis>=5.0")
 
 
 def _model_scope(role, dit_variant="bf16"):
@@ -330,137 +285,18 @@ def wait_for_drive_file(path: Path, timeout_sec: float = 90.0, poll_sec: float =
         time.sleep(min(poll_sec, remaining))
 
 
-def _wait_for_artifact(project_root, relative, timeout_sec):
-    _import_remote("models").check_relative(relative)
-    path = project_root / relative
-    token = _drive_token()
-    if not token:
-        return wait_for_drive_file(path, timeout_sec=timeout_sec)
-
-    def pull(deadline):
-        try:
-            drive = _Drive(token)
-            parent = drive.folder(("ColabUltra", project_root.name, *Path(relative).parts[:-1]), deadline=deadline)
-            entry = drive.find(parent, path.name, deadline=deadline) if parent else None
-            if entry and int(entry.get("size", 0)) > 0:
-                with _atomic_output(path) as staged:
-                    drive.download(entry, staged, deadline=deadline)
-        except (OSError, ValueError, KeyError):
-            # Drive may have listed the name before its media became available.
-            pass
-
-    return wait_for_drive_file(path, timeout_sec=timeout_sec, pull=pull)
-
-
-def _drive_token():
-    return os.environ.get("COLAB_ULTRA_DRIVE_TOKEN") or os.environ.get("DRIVE_ACCESS_TOKEN") or globals().get("_cu_drive_tok")
-
-
-class _Drive:
-    def __init__(self, token):
-        import requests
-
-        self.http = requests
-        self.headers = {"Authorization": f"Bearer {token}"}
-
-    def request(self, method, url=DRIVE_FILES_URL, *, deadline=None, timeout=15, headers=None, **kwargs):
-        if deadline is not None:
-            timeout = min(timeout, deadline - time.monotonic())
-            if timeout <= 0:
-                raise TimeoutError("Drive artifact deadline expired")
-        response = self.http.request(method, url, headers=self.headers if headers is None else headers,
-                                     timeout=timeout, **kwargs)
-        response.raise_for_status()
-        return response
-
-    def find(self, parent, name, *, folder=False, deadline=None):
-        name = name.replace("\\", "\\\\").replace("'", "\\'")
-        operator = "=" if folder else "!="
-        query = f"'{parent}' in parents and name = '{name}' and mimeType {operator} '{DRIVE_FOLDER_MIME}' and trashed = false"
-        params = {"q": query, "fields": "files(id,size)", "orderBy": "modifiedTime desc", "pageSize": 1}
-        entries = self.request("GET", params=params, deadline=deadline).json().get("files", [])
-        return entries[0] if entries else None
-
-    def folder(self, parts, *, create=False, deadline=None):
-        parent = "root"
-        for name in parts:
-            entry = self.find(parent, name, folder=True, deadline=deadline)
-            if entry is None:
-                if not create:
-                    return None
-                entry = self.request("POST", params={"fields": "id"}, json={
-                    "name": name, "mimeType": DRIVE_FOLDER_MIME, "parents": [parent],
-                }).json()
-            parent = entry["id"]
-        return parent
-
-    def download(self, entry, dest, *, deadline=None):
-        with self.request("GET", f"{DRIVE_FILES_URL}/{entry['id']}", params={"alt": "media"},
-                          stream=True, deadline=deadline) as response, dest.open("wb") as handle:
-            for chunk in response.iter_content(chunk_size=1024 * 1024):
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise TimeoutError("Drive artifact deadline expired")
-                handle.write(chunk)
-        if dest.stat().st_size != int(entry["size"]):
-            raise OSError("Incomplete Drive artifact")
-
-    def download_python_tree(self, parent, dest):
-        dest.mkdir()
-        params = {"q": f"'{parent}' in parents and trashed = false", "pageSize": 100,
-                  "fields": "nextPageToken,files(id,name,mimeType,size)"}
-        while True:
-            page = self.request("GET", params=params).json()
-            for entry in page.get("files", []):
-                name = entry["name"]
-                if not _safe_name(name) or name.startswith((".", "__pycache__")):
-                    continue
-                if entry["mimeType"] == DRIVE_FOLDER_MIME:
-                    self.download_python_tree(entry["id"], dest / name)
-                elif name.endswith(".py"):
-                    self.download(entry, dest / name)
-            if not page.get("nextPageToken"):
-                return
-            params["pageToken"] = page["nextPageToken"]
-
-    def upload(self, path, parts):
-        parent = self.folder(parts[:-1], create=True)
-        name = parts[-1]
-        previous = self.find(parent, name)
-        url = "https://www.googleapis.com/upload/drive/v3/files"
-        size = str(path.stat().st_size)
-        if previous:
-            method, url, metadata = "PATCH", f"{url}/{previous['id']}", {"name": name}
-        else:
-            method, metadata = "POST", {"name": name, "parents": [parent]}
-        session = self.request(method, url, params={"uploadType": "resumable"}, json=metadata,
-                               headers={**self.headers, "X-Upload-Content-Length": size})
-        with path.open("rb") as handle:
-            self.request("PUT", session.headers["Location"], data=handle,
-                         headers={"Content-Length": size}, timeout=120)
-
-
-def _publish_artifact(path, project_root, relative):
-    uploader = globals().get("_cu_upload_large_to_drive")
-    token = _drive_token()
+def _try_download_drive_file(drive, parts, dest, *, deadline=None):
     try:
-        if callable(uploader):
-            uploader(str(path), relative)
-        elif token and (os.environ.get("COLAB_ULTRA_KAGGLE") == "1"
-                        or not Path(path).resolve().is_relative_to(Path("/content/drive"))):
-            _Drive(token).upload(path, ("ColabUltra", project_root.name, *Path(relative).parts))
-    except Exception as exc:
-        detail = "" if token else f": {exc}"
-        print(f"[Warn] live Drive upload skipped ({type(exc).__name__}){detail}", flush=True)
-
-
-@contextmanager
-def _atomic_output(dest):
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dest.parent) as staging:
-        staged = Path(staging) / dest.name
-        yield staged
-        staged.replace(dest)
-    os.sync()
+        parent = drive.folder(parts[:-1], deadline=deadline)
+        entry = drive.find(parent, parts[-1], deadline=deadline) if parent else None
+        if not entry or int(entry.get("size", 0)) <= 0:
+            return False
+        with _atomic_output(dest) as staged:
+            drive.download(entry, staged, deadline=deadline)
+    except (OSError, ValueError, KeyError):
+        # Drive may have listed the name before its media became available.
+        return False
+    return True
 
 
 def _configure_compile_cache_env(local_dir: Path) -> None:
@@ -471,7 +307,7 @@ def _configure_compile_cache_env(local_dir: Path) -> None:
 
 
 def _compile_cache_archive(torch_module) -> Path | None:
-    if os.environ.get("COLAB_ULTRA_KAGGLE") == "1":
+    if _uses_drive_api():
         if not _drive_token():
             return None
     elif not DRIVE_COMPILE_CACHE_DIR.parent.parent.is_dir():
@@ -534,7 +370,7 @@ def _restore_compile_cache(archive: Path | None, local_dir: Path) -> int:
         if _nonempty_file(archive):
             count = _extract_compile_cache(archive, local_dir)
         else:
-            if os.environ.get("COLAB_ULTRA_KAGGLE") != "1" or not (token := _drive_token()):
+            if not _uses_drive_api() or not (token := _drive_token()):
                 return 0
             drive = _Drive(token)
             parent = drive.folder(_DRIVE_COMPILE_CACHE_PARTS)
@@ -559,7 +395,7 @@ def _save_compile_cache(archive: Path | None, local_dir: Path, initial_files: in
         if archive is None or count == 0:
             return False
         token = None
-        if os.environ.get("COLAB_ULTRA_KAGGLE") == "1":
+        if _uses_drive_api():
             if (0 < initial_files and count <= initial_files) or not (token := _drive_token()):
                 return False
         elif _nonempty_file(archive) and count <= initial_files:
@@ -601,11 +437,8 @@ def _save_active_compile_cache() -> None:
 def _save_pt(dest, payload):
     import torch
 
-    with tempfile.TemporaryDirectory(dir="/tmp") as local:
-        path = Path(local) / "payload.pt"
-        torch.save(payload, path)
-        with _atomic_output(dest) as staged:
-            shutil.copyfile(path, staged)
+    with _atomic_output(dest) as staged:
+        torch.save(payload, staged)
 
 
 def _install_embed_dependencies():
@@ -871,7 +704,7 @@ def _resize_vision_image(image):
     return image if image.size == size else image.resize(size, Image.Resampling.LANCZOS)
 
 
-def _encode_prompt(te_bundle, prompt, edit_paths):
+def _encode_prompt(te_bundle, prompt, images):
     import torch
 
     model, processor = te_bundle
@@ -880,13 +713,7 @@ def _encode_prompt(te_bundle, prompt, edit_paths):
     dev0 = vision_weight.device
     token_ids, tags = [], []
     pixel_values = image_grid_thw = mm_token_type_ids = None
-    if edit_paths:
-        from PIL import Image
-
-        images = []
-        for path in edit_paths:
-            with Image.open(path) as image:
-                images.append(_resize_vision_image(image))
+    if images:
         vision = processor.image_processor(images=images, return_tensors="pt")
         merge_area = int(processor.image_processor.merge_size) ** 2
         start, pad, end = (tokenizer.convert_tokens_to_ids(token)
@@ -927,10 +754,7 @@ def _edit_image_specs(task):
     return specs
 
 
-def _embed_task(te_bundle, settings, code, task, progress):
-    import torch
-
-    start = time.perf_counter()
+def _load_embed_item(settings, code, task):
     prompt = task["prompt"]
     if not isinstance(prompt, str):
         raise ValueError("prompt must be a string")
@@ -938,33 +762,37 @@ def _embed_task(te_bundle, settings, code, task, progress):
     project_root = code.parent
     edit_paths = []
     edit_digests = []
-    if specs:
-        resolve_image = _import_remote("recipe").resolve_image
-        for spec in specs:
-            path = resolve_image(spec, code, project_root)
-            edit_paths.append(path)
-            digest = hashlib.sha256()
-            with path.open("rb") as image_file:
-                for chunk in iter(partial(image_file.read, 1024 * 1024), b""):
-                    digest.update(chunk)
-            edit_digests.append(digest.hexdigest())
+    for spec in specs:
+        path = _wait_for_edit_image(spec, code, project_root, settings["drive_wait_sec"])
+        edit_paths.append(path)
+        digest = hashlib.sha256()
+        with path.open("rb") as image_file:
+            for chunk in iter(partial(image_file.read, 1024 * 1024), b""):
+                digest.update(chunk)
+        edit_digests.append(digest.hexdigest())
     key = json.dumps({"prompt": prompt, "edits": edit_digests}, sort_keys=True)
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
-    relative = f"{settings['embeds_dir'].rstrip('/')}/{digest[:16]}.pt"
-    dest = project_root / relative
-    cache_hit = _nonempty_file(dest)
-    if not cache_hit:
-        progress("encoding_prompt")
-        try:
-            embeds, tags = _encode_prompt(te_bundle, prompt, edit_paths)
-        finally:
-            cuda = getattr(torch, "cuda", None)
-            if cuda is not None and cuda.is_available():
-                cuda.empty_cache()
-        _save_pt(dest, {"prompt": prompt, "prompt_embeds": embeds, "text_token_tags": tags})
-        _publish_artifact(dest, project_root, relative)
-    return relative, {"prompt_embeds_rel": relative, "embed_sec": time.perf_counter() - start,
-                      "embed_cache_hit": cache_hit}
+    dest = task["_output_dir"] / ("embed-" + digest + ".pt")
+    return dest, (prompt, [_load_vision_image(path) for path in edit_paths])
+
+
+def _load_vision_image(path):
+    from PIL import Image
+
+    with Image.open(path) as image:
+        return _resize_vision_image(image)
+
+
+def _encode_embed(te_bundle, prompt, images):
+    import torch
+
+    try:
+        embeds, tags = _encode_prompt(te_bundle, prompt, images)
+    finally:
+        cuda = getattr(torch, "cuda", None)
+        if cuda is not None and cuda.is_available():
+            cuda.empty_cache()
+    return {"prompt": prompt, "prompt_embeds": embeds, "text_token_tags": tags}
 
 
 def _ensure_h3_import_path():
@@ -988,9 +816,8 @@ def _ensure_h3_import_path():
         importlib.invalidate_caches()
         return
 
-    token = _drive_token()
-    if os.environ.get("COLAB_ULTRA_KAGGLE") == "1" and token:
-        # Kaggle's bootstrap materializes cu_remote only. Pull the library published by sync-remote.
+    if token := _drive_token():
+        # Pull the library published by sync-remote when it is missing locally.
         try:
             drive = _Drive(token)
             parent = drive.folder(("ColabUltra", "scripts", "h3_infer"))
@@ -1069,25 +896,32 @@ def _load_dit(settings, bf16_dir):
 def _wait_for_edit_image(spec, code, project_root, timeout_sec):
     resolve_image = _import_remote("recipe").resolve_image
     deadline = time.monotonic() + timeout_sec
+    spec_path = Path(spec).expanduser()
     while True:
         try:
             path = resolve_image(spec, code, project_root)
             break
         except FileNotFoundError:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if time.monotonic() >= deadline:
                 raise
+            if (spec_path.parts and not spec_path.is_absolute() and ".." not in spec_path.parts
+                    and _uses_drive_api() and (token := _drive_token())):
+                drive = _Drive(token)
+                project_parts = ("ColabUltra", project_root.name)
+                if any(_try_download_drive_file(drive, (*parent, *spec_path.parts), code / spec_path, deadline=deadline)
+                       for parent in ((*project_parts, "code"), project_parts)):
+                    continue
             # Refresh the candidate directories before retrying recipe resolution.
             for folder in (code, project_root, project_root / "data", project_root / "runs"):
                 try:
-                    os.listdir((folder / Path(spec).expanduser()).parent)
+                    os.listdir((folder / spec_path).parent)
                 except OSError:
                     pass
-            time.sleep(min(1.0, remaining))
+            time.sleep(max(0.0, min(1.0, deadline - time.monotonic())))
     return wait_for_drive_file(path, timeout_sec=max(0.0, deadline - time.monotonic()))
 
 
-class _DiTRunner:
+class _DiTRunner(pipeline.StageHandler):
     def __init__(self, pipe, active_attn, settings, code):
         self.pipe = pipe
         self.active_attn = active_attn
@@ -1108,7 +942,9 @@ class _DiTRunner:
             self.resident = None
             resident.__exit__(None, None, None)
 
-    def _prepare_item(self, task):
+    def load(self, task):
+        import torch
+
         if not _safe_name(task["slug"]):
             raise ValueError("slug must be a safe single-segment name")
         specs = _edit_image_specs(task)
@@ -1117,125 +953,88 @@ class _DiTRunner:
             raise ValueError("Output height and width must be positive")
         item["seed"] = int(task.get("seed", self.settings["seed_base"]))
         timeout = self.settings["drive_wait_sec"]
-        item["prompt_embeds"] = _wait_for_artifact(self.project_root, task["prompt_embeds_rel"], timeout)
+        item["prompt_embeds"] = torch.load(task["_input"], map_location="cpu", weights_only=True)
         if specs:
             item["edit_images"] = [
                 str(_wait_for_edit_image(spec, self.code, self.project_root, timeout)) for spec in specs
             ]
         return item
 
-    def _save_latents(self, slug, item, result):
+    def _host_result(self, item, result, dit_sec):
         latents, stats = result
-        metadata = {
+        fields = {
             "step_ms": [float(value) for value in stats.step_ms],
             "peak_vram_bytes": int(stats.peak_vram_bytes) if stats.peak_vram_bytes is not None else None,
             "active_attention_backend": self.active_attn,
         }
-        output_size = [(item[key] + 31) // 32 * 32 for key in ("width", "height")]
-        relative = f"data/h3_latents_cache/{self.settings['run_name']}/{slug}.pt"
-        _save_pt(self.project_root / relative, {
-            "latents": latents.cpu(), "output_size": output_size, "seed": item["seed"], **metadata,
-        })
-        return relative, {"latents_rel": relative, **metadata}
+        size = [(item[key] + 31) // 32 * 32 for key in ("width", "height")]
+        payload = {"latents": latents.cpu(), "output_size": size, "seed": item["seed"], **fields}
+        return payload, {**fields, "dit_sec": dit_sec}
 
-    def __call__(self, tasks, progress, complete, fail):
-        if any(task.get("edit_image") for _, task in tasks):
-            self._run_batch(tasks, progress, complete, fail)
-            return
+    def save(self, task, result):
+        payload, fields = result
+        dest = task["_output_dir"] / (task["slug"] + ".pt")
+        _save_pt(dest, payload)
+        return dest, fields
 
-        for msg_id, task in tasks:
-            try:
-                start = time.perf_counter()
-                item = self._prepare_item(task)
-                self._enter_resident()
-                self._run_item(msg_id, task, item, progress, complete, start)
-            except Exception as exc:
-                fail([(msg_id, task)], exc)
+    def compute(self, task, loaded, progress):
+        return self.compute_batch([(task, loaded)], lambda slug, step: progress(step))[0]
 
-    def _run_item(self, msg_id, task, item, progress, complete, start):
-        slug = task["slug"]
-
-        def report_step(step, _latents, _vel):
-            progress(slug, f"dit_step_{step + 1}/6")
-
-        embeds = item.pop("prompt_embeds")
-        result = self.pipe(embeds, **item, output_type="latent", return_stats=True, step_callback=report_step)
-        relative, fields = self._save_latents(slug, item, result)
-        complete(msg_id, task, relative, {**fields, "dit_sec": time.perf_counter() - start})
-
-    def _run_streaming_batch(self, valid_tasks, batch_items, progress, complete, fail):
+    def compute_batch(self, items, progress):
         import torch
 
-        pending = dict(valid_tasks)
-        try:
-            with torch.inference_mode(), self.pipe._vae_on_device():
-                for (msg_id, task), item in zip(valid_tasks, batch_items):
+        results = [None] * len(items)
+        specs = [dict(spec) for _, spec in items]
+        if any(spec.get("edit_images") for spec in specs):
+            self.close()
+            methods = ("_vae_on_device", "_generation_sizes", "_initial_latents", "_encode_references")
+            if not all(name in dir(self.pipe) and callable(getattr(self.pipe, name)) for name in methods):
+                def report(index, step, _latents, _velocity):
+                    progress(items[index][0]["slug"], f"dit_step_{step + 1}/6")
+
+                start = time.perf_counter()
+                outputs = self.pipe.generate_batch(specs, output_type="latent", return_stats=True, step_callback=report)
+                elapsed = time.perf_counter() - start
+                if len(outputs) != len(specs):
+                    raise ValueError("DiT batch returned a different number of results than tasks")
+                for i, (spec, output) in enumerate(zip(specs, outputs)):
                     try:
-                        _, shape = self.pipe._generation_sizes(item["height"], item["width"], None)
-                        generator, item["latents"] = self.pipe._initial_latents(shape, item["seed"], "cpu", None)
-                        if item.get("edit_images"):
-                            item["ref_latents"] = self.pipe._encode_references(
-                                item.pop("edit_images"), generator, "cpu", None, None,
-                            )
+                        steps = output[1].step_ms
+                        results[i] = self._host_result(spec, output, round(sum(steps) / 1000 if steps else elapsed, 3))
                     except Exception as exc:
-                        del pending[msg_id]
-                        fail([(msg_id, task)], exc)
-            if pending:
-                self._enter_resident()
-        except Exception as exc:
-            fail(pending.items(), exc)
-            return
+                        results[i] = exc
+                return results
 
-        for (msg_id, task), item in zip(valid_tasks, batch_items):
-            if msg_id not in pending:
+            with torch.inference_mode(), self.pipe._vae_on_device():
+                for i, spec in enumerate(specs):
+                    try:
+                        _, shape = self.pipe._generation_sizes(spec["height"], spec["width"], None)
+                        generator, spec["latents"] = self.pipe._initial_latents(shape, spec["seed"], "cpu", None)
+                        if spec.get("edit_images"):
+                            spec["ref_latents"] = self.pipe._encode_references(
+                                spec.pop("edit_images"), generator, "cpu", None, None)
+                    except Exception as exc:
+                        results[i] = exc
+
+        for i, ((task, _), spec) in enumerate(zip(items, specs)):
+            if results[i] is not None:
                 continue
+
+            def report(step, _latents, _velocity):
+                progress(task["slug"], f"dit_step_{step + 1}/6")
+
             try:
-                self._run_item(msg_id, task, item, progress, complete, time.perf_counter())
+                start = time.perf_counter()
+                self._enter_resident()
+                embeds = spec.pop("prompt_embeds")
+                output = self.pipe(embeds, **spec, output_type="latent", return_stats=True, step_callback=report)
+                results[i] = self._host_result(spec, output, time.perf_counter() - start)
+                del output
             except Exception as exc:
-                fail([(msg_id, task)], exc)
-
-    def _run_batch(self, tasks, progress, complete, fail):
-        valid_tasks = []
-        batch_items = []
-        for msg_id, task in tasks:
-            try:
-                item = self._prepare_item(task)
-            except Exception as exc:
-                fail([(msg_id, task)], exc)
-            else:
-                valid_tasks.append((msg_id, task))
-                batch_items.append(item)
-        if not batch_items:
-            return
-        self.close()
-        streaming_methods = ("_vae_on_device", "_generation_sizes", "_initial_latents", "_encode_references")
-        pipe_attributes = dir(self.pipe)
-        if all(name in pipe_attributes and callable(getattr(self.pipe, name)) for name in streaming_methods):
-            self._run_streaming_batch(valid_tasks, batch_items, progress, complete, fail)
-            return
-
-        def report_batch_step(item_idx, step, _latents, _vel):
-            progress(valid_tasks[item_idx][1]["slug"], f"dit_step_{step + 1}/6")
-
-        try:
-            start = time.perf_counter()
-            results = self.pipe.generate_batch(batch_items, output_type="latent", return_stats=True,
-                                               step_callback=report_batch_step)
-            batch_sec = time.perf_counter() - start
-            if len(results) != len(batch_items):
-                raise RuntimeError("DiT batch returned a different number of results than tasks")
-        except Exception as exc:
-            fail(valid_tasks, exc)
-            return
-
-        for (msg_id, task), item, result in zip(valid_tasks, batch_items, results):
-            try:
-                relative, fields = self._save_latents(task["slug"], item, result)
-                step_ms = fields["step_ms"]
-                dit_sec = round(sum(step_ms) / 1000.0 if step_ms else batch_sec, 3)
-                complete(msg_id, task, relative, {**fields, "dit_sec": dit_sec})
-            except Exception as exc:
-                fail([(msg_id, task)], exc)
+                results[i] = exc
+            finally:
+                spec.clear()
+        return results
 
 
 def _resolve_vae_device(requested):
@@ -1295,21 +1094,29 @@ def _decode_image(vae, latents, output_size, tile_batch_size):
     return image
 
 
-def _vae_task(vae, settings, project_root, task, progress):
+def _load_vae_item(task):
     import torch
 
     start = time.perf_counter()
+    return start, torch.load(task["_input"], map_location="cpu", weights_only=True)
+
+
+def _compute_vae(vae, tile_batch_size, task, loaded, progress):
+    start, payload = loaded
+    progress("decoding_vae")
+    image = _decode_image(vae, payload["latents"], payload["output_size"], tile_batch_size)
+    return start, image, {k: v for k, v in payload.items() if k != "latents"}
+
+
+def _save_image(settings, project_root, task, result):
+    start, image, payload = result
     slug = task["slug"]
     fmt = _output_format(task.get("output_format", settings["output_format"]))
-    latents_path = _wait_for_artifact(project_root, task["latents_rel"], settings["drive_wait_sec"])
-    progress("decoding_vae")
-    payload = torch.load(latents_path, map_location="cpu", weights_only=True)
-    image = _decode_image(vae, payload["latents"], payload["output_size"], settings["vae_tile_batch_size"])
     run_name = settings["run_name"]
-    run_dir = project_root / "runs" / run_name
+    run_dir = task["_output_dir"]
     out_path = run_dir / f"{slug}.{fmt}"
     with _atomic_output(out_path) as staged:
-        image.save(staged, **SAVE_OPTIONS[fmt])
+        image.save(staged, format="JPEG" if fmt in ("jpg", "jpeg") else fmt.upper(), **SAVE_OPTIONS[fmt])
     stats = {
         "slug": slug, "file": out_path.name, "vae_worker": task["vae_worker"],
         "vae_sec": time.perf_counter() - start,
@@ -1320,65 +1127,9 @@ def _vae_task(vae, settings, project_root, task, progress):
     stats_path = run_dir / f"{slug}.json"
     with _atomic_output(stats_path) as staged:
         staged.write_text(json.dumps(stats, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    for path in (out_path, stats_path):
+    for path in ((out_path,) if slug.casefold() == "manifest" else (stats_path, out_path)):
         _publish_artifact(path, project_root, f"runs/{run_name}/{path.name}")
     return str(out_path), {}
-
-
-def should_exit_worker(own_status, upstream_statuses) -> bool:
-    return own_status.get("unclaimed", 0) == 0 and all(status.get("all_done") is True for status in upstream_statuses)
-
-
-def _run_loop(role, worker_id, queues, settings, process, redact):
-    index = STAGE_ROLES.index(role)
-    my_queue = queues[role]
-    upstreams = [queues[upstream] for upstream in STAGE_ROLES[:index]]
-    next_queue = queues[STAGE_ROLES[index + 1]] if index + 1 < len(STAGE_ROLES) else None
-    batch_size = settings["dit_batch_size"] if role == "dit" else 1
-    poll_sec = settings["poll_interval_sec"]
-
-    def progress(slug, step):
-        my_queue.report_progress(slug, worker_id, step)
-        print(redact(f"[{role} {worker_id}] {slug} {step}"), flush=True)
-
-    def complete(msg_id, task, output, fields):
-        if next_queue is not None:
-            next_queue.push([{**task, **fields, f"{role}_worker": worker_id}])
-        my_queue.ack(msg_id, task["slug"], worker_id, output=output)
-
-    def fail(tasks, exc):
-        print(redact(traceback.format_exc()), file=sys.stderr, flush=True)
-        error = redact(f"{type(exc).__name__}: {exc}")
-        for msg_id, task in tasks:
-            my_queue.fail(msg_id, task["slug"], worker_id, error)
-
-    empty_polls = 0
-    while True:
-        tasks = my_queue.claim_batch(
-            worker_id, count=batch_size, reclaim_idle_ms=settings["reclaim_idle_ms"], block_ms=int(poll_sec * 1000),
-        )
-        if not tasks:
-            # Each upstream publishes its handoff before acknowledging its input.
-            upstream_statuses = [queue.status() for queue in upstreams]
-            empty_polls = empty_polls + 1 if should_exit_worker(my_queue.status(), upstream_statuses) else 0
-            if empty_polls >= 2:
-                my_queue.set_worker_status(worker_id, "stopped")
-                return 0
-            time.sleep(poll_sec)
-            continue
-        empty_polls = 0
-        if role == "dit":
-            process(tasks, progress, complete, fail)
-            continue
-        for msg_id, task in tasks:
-            slug = task["slug"]
-            try:
-                if not _safe_name(slug):
-                    raise ValueError("slug must be a safe single-segment name")
-                output, fields = process({**task, f"{role}_worker": worker_id}, partial(progress, slug))
-                complete(msg_id, task, output, fields)
-            except Exception as exc:
-                fail([(msg_id, task)], exc)
 
 
 def _worker_script_path(code):
@@ -1393,13 +1144,13 @@ def _worker_script_path(code):
     raise RuntimeError(f"Place {name} in {code} or {REMOTE_SCRIPTS} to launch embed_vae children.")
 
 
-def _launch_embed_vae(script, code, worker_id, redis_url, model_root):
+def _launch_embed_vae(script, code, worker_id, model_root, settings):
     import torch
 
     if os.environ.get("COLAB_ULTRA_KAGGLE") == "1":
         _ensure_h3_import_path()
 
-    env = {**os.environ, "COLAB_ULTRA_REDIS_URL": redis_url, "COLAB_ULTRA_STAGED_MODELS": str(model_root)}
+    env = {**os.environ, "COLAB_ULTRA_STAGED_MODELS": str(model_root)}
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(code), env.get("PYTHONPATH"))))
     token = _drive_token()
     if token:
@@ -1419,18 +1170,20 @@ def _launch_embed_vae(script, code, worker_id, redis_url, model_root):
 
     def launch(role, suffix, child_env):
         child = subprocess.Popen(
-            [sys.executable, "-u", str(script), "--role", role, "--worker-id", f"{worker_id}-{suffix}"],
+            [sys.executable, "-u", str(script), *shard_worker.child_arguments(settings), "--order",
+             "reverse" if suffix == "vae-1" else "forward" if role == "vae" else settings["shard_order"], "--role", role, "--worker-id", f"{worker_id}-{suffix}"],
             env=child_env,
         )
         children.append(child)
         return child
 
     try:
-        vae0_env = {**env, "CUDA_VISIBLE_DEVICES": "0", "COLAB_ULTRA_VAE_DEVICE": "cuda"}
+        devices = env.get("CUDA_VISIBLE_DEVICES", "0,1").split(",")
+        vae0_env = {**env, "CUDA_VISIBLE_DEVICES": devices[0].strip(), "COLAB_ULTRA_VAE_DEVICE": "cuda"}
         if gpu_count >= 2:
-            embed_env = {**env}
+            embed_env = {**env, "CUDA_VISIBLE_DEVICES": devices[0].strip()}
             embed_env.setdefault("COLAB_ULTRA_TE_OFFLOAD_LAYERS", str(EMBED_VAE_OFFLOAD_LAYERS))
-            vae1_env = {**env, "CUDA_VISIBLE_DEVICES": "1", "COLAB_ULTRA_VAE_DEVICE": "cuda"}
+            vae1_env = {**env, "CUDA_VISIBLE_DEVICES": devices[1].strip(), "COLAB_ULTRA_VAE_DEVICE": "cuda"}
             vae1_env.setdefault("COLAB_ULTRA_VAE_TILE_BATCH_SIZE", str(EMBED_VAE_CONCURRENT_VAE_TILE_BATCH_SIZE))
             embed_proc = launch("embed", "embed", embed_env)
             launch("vae", "vae-1", vae1_env)
@@ -1473,70 +1226,60 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Run one stage of the MiniMax-H3 pipeline")
     parser.add_argument("--role", choices=ROLES)
     parser.add_argument("--worker-id")
-    parser.add_argument("--dry-run", action="store_true", help="Show queue and model settings")
+    parser.add_argument("--dry-run", action="store_true", help="Show shard and model settings")
+    shard_worker.add_arguments(parser)
     args = parser.parse_args(argv)
     cwd = Path.cwd()
     code = cwd if cwd.name == "code" else cwd / "code"
     try:
         role, worker_id = resolve_worker(args.role, args.worker_id)
-        settings = _settings(code)
+        dry_run = args.dry_run or os.environ.get("CU_DRY_RUN") == "1"
+        settings = _settings(code, dry_run=dry_run)
+        shard_worker.configure(settings, args, role)
+        if not _safe_name(worker_id):
+            raise ValueError("Invalid worker_id")
     except (ValueError, TypeError, OSError, OverflowError) as exc:
         parser.error(str(exc))
-    queue_names = {stage: settings[f"{stage}_queue"] for stage in STAGE_ROLES}
     scope = _model_scope(role, settings["dit_variant"])
     if args.dry_run or os.environ.get("CU_DRY_RUN") == "1":
         print(f"Dry run: role={role} worker_id={worker_id} run_name={settings['run_name']}")
-        print(f"Queues: {queue_names}")
         if role == "embed_vae":
             print("With 2+ GPUs, embed runs with tail TE layers CPU-offloaded concurrently with VAE on GPU 1.")
             print("VAE on GPU 0 starts after embed exits successfully.")
             print("With fewer than two GPUs, embed runs sequentially before VAE on GPU 0.")
-        else:
-            upstreams = [queue_names[stage] for stage in STAGE_ROLES[:STAGE_ROLES.index(role)]]
-            print(f"Upstream queues: {upstreams}")
+        print(f"Settings: {json.dumps(settings, sort_keys=True)}")
         for group, files in scope.items():
             print(f"Model staging: {'/'.join(group)}: {', '.join(files)}")
         return 0
 
     try:
-        redis_url = resolve_redis_url(code)
-    except (OSError, ValueError) as exc:
-        raise SystemExit(f"Redis configuration failed ({type(exc).__name__}). "
-                         "Check COLAB_ULTRA_REDIS_URL, /tmp/.cu_redis_url, or code/.redis_url.") from None
-    redact = _redis_redactor(redis_url)
-    try:
-        if not redis_url.startswith(("http://", "https://")):
-            _install_redis()
         if role == "embed_vae":
             script = _worker_script_path(code)
-            return _launch_embed_vae(script, code, worker_id, redis_url, _stage_models(scope))
-        task_queue = _import_remote("queue").TaskQueue
-        queues = {stage: task_queue(redis_url, name) for stage, name in queue_names.items()}
+            return _launch_embed_vae(script, code, worker_id, _stage_models(scope), settings)
         staged_models = os.environ.get("COLAB_ULTRA_STAGED_MODELS")
         nvme_root = Path(staged_models) if staged_models else _stage_models(scope)
         bf16_dir = nvme_root.joinpath(*IMAGE_GROUP)
         if role == "embed":
             try:
                 te_bundle = _load_embed(settings, bf16_dir, nvme_root.joinpath(*TE_GROUP))
-                process = partial(_embed_task, te_bundle, settings, code)
-                return _run_loop(role, worker_id, queues, settings, process, redact)
+                process = shard_worker.EmbeddingStage(partial(_load_embed_item, settings, code),
+                                                      partial(_encode_embed, te_bundle), _save_pt)
+                return shard_worker.run_stage(role, worker_id, settings, code, process)
             finally:
                 _save_active_compile_cache()
         if role == "dit":
             try:
                 pipe, active = _load_dit(settings, bf16_dir)
                 runner = _DiTRunner(pipe, active, settings, code)
-                try:
-                    return _run_loop(role, worker_id, queues, settings, runner, redact)
-                finally:
-                    runner.close()
+                return shard_worker.run_stage(role, worker_id, settings, code, runner, batch=True)
             finally:
                 _save_active_compile_cache()
         vae, tile_batch_size = _load_vae(bf16_dir, settings)
-        process = partial(_vae_task, vae, {**settings, "vae_tile_batch_size": tile_batch_size}, code.parent)
-        return _run_loop(role, worker_id, queues, settings, process, redact)
+        process = pipeline.FunctionStage(load=_load_vae_item, compute=partial(_compute_vae, vae, tile_batch_size),
+                                         save=partial(_save_image, settings, code.parent))
+        return shard_worker.run_stage(role, worker_id, settings, code, process)
     except Exception as exc:
-        raise SystemExit(redact(f"H3 {role} worker failed ({type(exc).__name__}): {exc}")) from None
+        raise SystemExit(f"H3 {role} worker failed ({type(exc).__name__}): {exc}") from None
 
 
 if __name__ == "__main__":

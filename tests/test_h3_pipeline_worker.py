@@ -1,4 +1,4 @@
-"""Exercise the H3 worker with offline queues and mocked model computation."""
+"""Exercise the H3 worker with local tar shards and mocked model computation."""
 
 import json
 import os
@@ -9,83 +9,33 @@ import tarfile
 from contextlib import contextmanager, nullcontext
 from io import BytesIO
 from pathlib import Path
+from threading import current_thread, main_thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
-from colab_ultra.remote import models, queue, recipe
+from colab_ultra.remote import models, recipe
 from recipes import h3_pipeline_worker as worker
-from test_queue import FakeRedis
 
 
 @pytest.fixture(autouse=True)
 def worker_environment(monkeypatch, tmp_path):
     for name in ("COLAB_ULTRA_WORKER_ROLE", "COLAB_ULTRA_WORKER_ID", "COLAB_ULTRA_SESSION",
-                 "COLAB_ULTRA_REDIS_URL", "COLAB_ULTRA_VAE_DEVICE", "COLAB_ULTRA_DRIVE_TOKEN", "DRIVE_ACCESS_TOKEN",
+                 "COLAB_ULTRA_VAE_DEVICE", "COLAB_ULTRA_DRIVE_TOKEN", "DRIVE_ACCESS_TOKEN",
                  "COLAB_ULTRA_DIT_VARIANT", "COLAB_ULTRA_STAGED_MODELS", "COLAB_ULTRA_KAGGLE", "CU_DRY_RUN",
                  "COLAB_ULTRA_TE_OFFLOAD_LAYERS", "COLAB_ULTRA_VAE_TILE_BATCH_SIZE",
                  "CUDA_VISIBLE_DEVICES"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(worker, "WORKER_ENV_FILE", tmp_path / ".cu_worker_env.json")
-    monkeypatch.setattr(worker, "REDIS_URL_FILE", tmp_path / ".cu_redis_url")
 
 
-@pytest.mark.parametrize(("own", "upstreams", "expected"), [
-    ({"unclaimed": 0, "pending": 2}, [], True),
-    ({}, [{"all_done": True}], True),
-    ({"unclaimed": 1}, [{"all_done": True}], False),
-    ({"unclaimed": 0}, [{"all_done": True}, {"all_done": False}], False),
-    ({"unclaimed": 0}, [{}], False),
-])
-def test_should_exit_worker(own, upstreams, expected):
-    assert worker.should_exit_worker(own, upstreams) is expected
-
-
-def test_loop_requires_two_consecutive_eligible_empty_polls(monkeypatch):
-    settings = {**worker.DEFAULTS, "poll_interval_sec": 0.25, "reclaim_idle_ms": 1234}
-    sleep = Mock()
-    monkeypatch.setattr(worker.time, "sleep", sleep)
-    own, embed, dit = Mock(), Mock(), Mock()
-    polls = [
-        (False, True, 0),
-        (True, True, 0),
-        (True, False, 0),
-        (True, True, 0),
-        (True, True, 1),
-        (True, True, 0),
-        (True, True, 0),
-    ]
-    own.claim_batch.side_effect = [[] for _ in polls]
-    embed.status.side_effect = [{"all_done": e} for e, _, _ in polls]
-    dit.status.side_effect = [{"all_done": d} for _, d, _ in polls]
-    own.status.side_effect = [{"unclaimed": n} for _, _, n in polls]
-    process = Mock()
-
-    assert worker._run_loop("vae", "cpu", {"embed": embed, "dit": dit, "vae": own},
-                            settings, process, str) == 0
-    assert own.claim_batch.call_args_list == [call("cpu", count=1, reclaim_idle_ms=1234, block_ms=250)] * len(polls)
-    assert embed.status.call_count == dit.status.call_count == own.status.call_count == len(polls)
-    assert sleep.call_args_list == [call(0.25)] * (len(polls) - 1)
-    own.set_worker_status.assert_called_once_with("cpu", "stopped")
-    process.assert_not_called()
-
-
-def test_resolve_redis_url_precedence(monkeypatch, tmp_path):
-    code = tmp_path / "code"
-    code.mkdir()
-    (code / ".redis_url").write_text(" redis://drive.example\n", encoding="utf-8")
-    worker.REDIS_URL_FILE.write_text(" https://temp-token@temp.example\n", encoding="utf-8")
-    monkeypatch.setenv("COLAB_ULTRA_REDIS_URL", " rediss://env.example\n")
-
-    assert worker.resolve_redis_url(code) == "rediss://env.example"
-    monkeypatch.setenv("COLAB_ULTRA_REDIS_URL", " \n")
-    assert worker.resolve_redis_url(code) == "https://temp-token@temp.example"
-    worker.REDIS_URL_FILE.unlink()
-    assert worker.resolve_redis_url(code) == "redis://drive.example"
-    (code / ".redis_url").unlink()
-    with pytest.raises(ValueError, match="COLAB_ULTRA_REDIS_URL"):
-        worker.resolve_redis_url(code)
+@pytest.fixture(params=["kaggle", "no-drive"])
+def drive_api_mode(monkeypatch, request):
+    if request.param == "kaggle":
+        monkeypatch.setenv("COLAB_ULTRA_KAGGLE", "1")
+    monkeypatch.setenv("COLAB_ULTRA_DRIVE_TOKEN", "drive-token")
+    monkeypatch.setattr(worker.os.path, "ismount", lambda _: False)
 
 
 def test_resolve_worker_precedence(monkeypatch):
@@ -109,15 +59,15 @@ def test_resolve_worker_precedence(monkeypatch):
         worker.resolve_worker()
 
 
-def test_settings_embed_directory_and_dit_batch_size(tmp_path):
+def test_settings_shard_size_and_dit_batch_size(tmp_path):
     config = tmp_path / "pipeline_worker.json"
     settings = worker._settings(tmp_path)
-    assert settings["embeds_dir"] == "runs/h3_embeds_cache"
+    assert settings["shard_size"] == 100
     assert settings["dit_batch_size"] == 4
 
-    config.write_text(json.dumps({"embeds_dir": "runs/custom/", "dit_batch_size": "2"}), encoding="utf-8")
+    config.write_text(json.dumps({"shard_size": 2, "dit_batch_size": "2"}), encoding="utf-8")
     settings = worker._settings(tmp_path)
-    assert settings["embeds_dir"] == "runs/custom/"
+    assert settings["shard_size"] == 2
     assert settings["dit_batch_size"] == 2
 
     config.write_text('{"dit_batch_size": 0}', encoding="utf-8")
@@ -145,13 +95,6 @@ def test_settings_reject_invalid_dit_variant(monkeypatch, tmp_path, source):
     else:
         monkeypatch.setenv("COLAB_ULTRA_DIT_VARIANT", "int8")
     with pytest.raises(ValueError, match="^dit_variant must be bf16 or int8_convrot$"):
-        worker._settings(tmp_path)
-
-
-@pytest.mark.parametrize("path", ["../cache", "runs/../cache", "/runs/cache", "runs/cache\n"])
-def test_settings_rejects_unsafe_embed_directory(tmp_path, path):
-    (tmp_path / "pipeline_worker.json").write_text(json.dumps({"embeds_dir": path}), encoding="utf-8")
-    with pytest.raises(ValueError, match="embeds_dir"):
         worker._settings(tmp_path)
 
 
@@ -615,7 +558,7 @@ def test_encode_prompt_edit_matches_h3_image_and_token_preprocessing(monkeypatch
     processor.image_processor.merge_size = 2
     processor.image_processor.return_value = {"pixel_values": pixels, "image_grid_thw": grid}
 
-    embeds, tags = worker._encode_prompt((model, processor), "Describe both", paths)
+    embeds, tags = worker._encode_prompt((model, processor), "Describe both", [worker._load_vision_image(p) for p in paths])
     assert image_open.call_args_list == exif_transpose.call_args_list == [call(path) for path in paths]
     for image, size in zip(images, [(1824, 1024), (1024, 1536)], strict=True):
         image.convert.assert_called_once_with("RGB")
@@ -691,9 +634,14 @@ def test_load_dit_passes_variant_checkpoint(monkeypatch, tmp_path, variant, chec
     ({"__version__": "2.8.0+cu128"}, "3.4.0 /build-1", "sm89_pt2.8.0_cu128_tr3.4.0_build-1.tar"),
     ({}, "", "sm89_ptunknown_trunknown.tar"),
 ])
-def test_compile_cache_archive_key(monkeypatch, tmp_path, torch_attrs, triton_ver, filename):
+@pytest.mark.parametrize("no_drive", [False, True], ids=["offline", "no-drive"])
+def test_compile_cache_archive_key(monkeypatch, tmp_path, torch_attrs, triton_ver, filename, no_drive):
     drive_project = tmp_path / "ColabUltra"
-    drive_project.mkdir()
+    if no_drive:
+        monkeypatch.setenv("COLAB_ULTRA_DRIVE_TOKEN", "drive-token")
+        monkeypatch.setattr(worker.os.path, "ismount", lambda _: False)
+    else:
+        drive_project.mkdir()
     cache_dir = drive_project / ".cache" / "h3_infer"
     monkeypatch.setattr(worker, "DRIVE_COMPILE_CACHE_DIR", cache_dir)
     package_version = Mock(return_value=triton_ver)
@@ -706,13 +654,14 @@ def test_compile_cache_archive_key(monkeypatch, tmp_path, torch_attrs, triton_ve
     package_version.assert_called_once_with("triton")
 
 
-@pytest.mark.parametrize("kaggle", [False, True], ids=["unmounted-drive", "kaggle"])
+@pytest.mark.parametrize("kaggle", [False, True], ids=["fuse-cache-missing", "kaggle"])
 def test_compile_cache_archive_skips_unavailable_drive(monkeypatch, tmp_path, kaggle):
     drive_project = tmp_path / "ColabUltra"
     cache_dir = drive_project / ".cache" / "h3_infer"
     monkeypatch.setattr(worker, "DRIVE_COMPILE_CACHE_DIR", cache_dir)
     token = Mock(return_value=None)
     monkeypatch.setattr(worker, "_drive_token", token)
+    monkeypatch.setattr(worker.os.path, "ismount", lambda _: not kaggle)
     if kaggle:
         monkeypatch.setenv("COLAB_ULTRA_KAGGLE", "1")
 
@@ -729,9 +678,7 @@ def test_compile_cache_archive_skips_unavailable_drive(monkeypatch, tmp_path, ka
 
 
 @pytest.mark.parametrize("unsafe", [False, True], ids=["valid", "unsafe"])
-def test_kaggle_restore_compile_cache_downloads_and_validates_tar(monkeypatch, tmp_path, capsys, unsafe):
-    monkeypatch.setenv("COLAB_ULTRA_KAGGLE", "1")
-    monkeypatch.setenv("COLAB_ULTRA_DRIVE_TOKEN", "drive-token")
+def test_drive_api_restore_compile_cache_downloads_and_validates_tar(monkeypatch, tmp_path, capsys, unsafe, drive_api_mode):
     archive = tmp_path / "drive" / "sm75_pt2.8.0_tr3.4.0.tar"
     local_dir = tmp_path / "local"
     source = tmp_path / "source.tar"
@@ -792,9 +739,7 @@ def test_kaggle_restore_compile_cache_skips_missing_archive(monkeypatch, tmp_pat
     assert capsys.readouterr().out == ""
 
 
-def test_kaggle_save_compile_cache_uploads_only_when_grown(monkeypatch, tmp_path, capsys):
-    monkeypatch.setenv("COLAB_ULTRA_KAGGLE", "1")
-    monkeypatch.setenv("COLAB_ULTRA_DRIVE_TOKEN", "drive-token")
+def test_drive_api_save_compile_cache_uploads_only_when_grown(monkeypatch, tmp_path, capsys, drive_api_mode):
     archive = tmp_path / "drive" / "sm75_pt2.8.0_tr3.4.0.tar"
     local_dir = tmp_path / "local"
     files = {"triton/hash/kernel": b"kernel", "inductor/module.so": b"module"}
@@ -943,11 +888,9 @@ def test_restore_compile_cache_handles_corrupt_archive(tmp_path, capsys, bad_tar
 
 def test_embed_restores_before_model_load_and_saves_on_worker_error(monkeypatch, tmp_path):
     processor, safe_open, replace_linear, _ = _mock_embed_loader(monkeypatch, gpu_count=2, vram=15, legacy_rotary=False)
-    monkeypatch.setenv("COLAB_ULTRA_REDIS_URL", "https://token@example.test")
     monkeypatch.setenv("COLAB_ULTRA_STAGED_MODELS", str(tmp_path / "models"))
     monkeypatch.setenv("TRITON_CACHE_DIR", "previous")
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", "previous")
-    monkeypatch.setattr(worker, "_import_remote", Mock(return_value=SimpleNamespace(TaskQueue=Mock())))
     local_dir = tmp_path / "local"
     archive = tmp_path / "cache.tar"
     monkeypatch.setattr(worker, "H3_CACHE_DIR", local_dir)
@@ -969,7 +912,7 @@ def test_embed_restores_before_model_load_and_saves_on_worker_error(monkeypatch,
     operations.restore.side_effect = restore_cache
     operations.run.side_effect = RuntimeError("worker stopped")
     monkeypatch.setattr(worker, "_restore_compile_cache", operations.restore)
-    monkeypatch.setattr(worker, "_run_loop", operations.run)
+    monkeypatch.setattr(worker.shard_worker, "run_stage", operations.run)
     monkeypatch.setattr(worker, "_save_compile_cache", operations.save)
 
     with pytest.raises(SystemExit, match="H3 embed worker failed .*worker stopped"):
@@ -982,15 +925,14 @@ def test_embed_restores_before_model_load_and_saves_on_worker_error(monkeypatch,
 
 
 def test_dit_saves_compile_cache_after_closing_on_worker_error(monkeypatch, tmp_path):
-    monkeypatch.setenv("COLAB_ULTRA_REDIS_URL", "https://token@example.test")
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("COLAB_ULTRA_STAGED_MODELS", str(tmp_path / "models"))
-    monkeypatch.setattr(worker, "_import_remote", Mock(return_value=SimpleNamespace(TaskQueue=Mock())))
     archive = tmp_path / "cache.tar"
     monkeypatch.setattr(worker, "_ACTIVE_COMPILE_CACHE", (archive, 2))
     monkeypatch.setattr(worker, "_load_dit", Mock(return_value=(object(), "sdpa")))
     operations = Mock()
-    monkeypatch.setattr(worker, "_DiTRunner", Mock(return_value=SimpleNamespace(close=operations.close)))
-    monkeypatch.setattr(worker, "_run_loop", operations.run)
+    monkeypatch.setattr(worker._DiTRunner, "close", operations.close)
+    monkeypatch.setattr(worker.pipeline, "_manifest", operations.run)
     monkeypatch.setattr(worker, "_save_compile_cache", operations.save)
     operations.run.side_effect = RuntimeError("worker stopped")
 
@@ -1036,111 +978,63 @@ def test_wait_for_drive_file_times_out(monkeypatch, tmp_path):
     assert sleep.call_args_list == [call(0.25), call(pytest.approx(0.15))]
 
 
-def test_wait_for_artifact_retries_drive_and_publishes_complete_download(monkeypatch, tmp_path, capsys):
-    project = tmp_path / "images' project"
-    relative = "data/latents/image.pt"
-    target = project / relative
-    monkeypatch.setattr(worker, "_cu_drive_tok", "private-drive-token", raising=False)
-    monkeypatch.setattr(worker, "_import_remote", {"models": models}.__getitem__)
+@pytest.mark.parametrize("available", [True, False])
+def test_no_drive_settings_pull_is_best_effort(monkeypatch, tmp_path, available):
+    monkeypatch.setenv("DRIVE_ACCESS_TOKEN", "drive-token")
+    monkeypatch.setattr(worker.os.path, "ismount", lambda _: False)
     monkeypatch.setattr(worker.os, "sync", Mock())
-    elapsed = 0.0
-    file_lookups = 0
-
-    def sleep(delay):
-        nonlocal elapsed
-        elapsed += delay
-
-    monkeypatch.setattr(worker.time, "sleep", sleep)
-    monkeypatch.setattr(worker.time, "monotonic", lambda: elapsed)
-
-    def request(method, url, *, headers, params, timeout, stream=False):
-        nonlocal file_lookups
-        assert method == "GET" and headers == {"Authorization": "Bearer private-drive-token"}
-        assert 0 < timeout <= 4 - elapsed
-        assert not target.exists()
-        response = MagicMock()
-        if stream:
-            assert url.endswith("/image-id") and params == {"alt": "media"}
-            content = [b"partial"] if file_lookups == 2 else [b"complete ", b"latents"]
-            response.iter_content.return_value = content
-            response.__enter__.return_value = response
-            return response
-        assert url == worker.DRIVE_FILES_URL
-        for parent, name, entry in (
-            ("root", "ColabUltra", "hub"), ("hub", "images\\' project", "project"),
-            ("project", "data", "data-id"), ("data-id", "latents", "latents-id"),
-        ):
-            if f"'{parent}' in parents and name = '{name}'" in params["q"]:
-                assert f"mimeType = '{worker.DRIVE_FOLDER_MIME}'" in params["q"]
-                response.json.return_value = {"files": [{"id": entry}]}
-                return response
-        assert "'latents-id' in parents and name = 'image.pt'" in params["q"]
-        file_lookups += 1
-        response.json.return_value = {"files": [] if file_lookups == 1 else [{"id": "image-id", "size": "16"}]}
-        return response
-
-    http = Mock(side_effect=request)
-    monkeypatch.setitem(sys.modules, "requests", SimpleNamespace(request=http))
-    assert worker._wait_for_artifact(project, relative, 4) == target
-    assert target.read_bytes() == b"complete latents" and elapsed == 2
-    assert list(target.parent.iterdir()) == [target]
-    worker.os.sync.assert_called_once()
-    http.reset_mock()
-    assert worker._wait_for_artifact(project, relative, 4) == target
-    http.assert_not_called()
-    assert "private-drive-token" not in capsys.readouterr().out
-
-
-def test_drive_api_upload_creates_folder_and_replaces_existing_file(monkeypatch, tmp_path):
-    monkeypatch.setenv("COLAB_ULTRA_DRIVE_TOKEN", "private-drive-token")
-    image = tmp_path / "image.png"
-    image.write_bytes(b"image")
-    responses = iter((
-        {"files": [{"id": "hub"}]}, {"files": [{"id": "project"}]}, {"files": [{"id": "runs"}]},
-        {"files": []}, {"id": "new-run"}, {"files": [{"id": "existing-image"}]}, {}, {},
-    ))
-
-    def respond(method, url, **kwargs):
-        if method == "PUT":
-            assert kwargs["data"].read() == b"image"
-        return Mock(headers={"Location": "https://upload.example/session"}, **{"json.return_value": next(responses)})
-
-    http = Mock(side_effect=respond)
-    monkeypatch.setitem(sys.modules, "requests", SimpleNamespace(request=http))
-    worker._publish_artifact(image, tmp_path, "runs/new-run/image.png")
-    assert [entry.args[0] for entry in http.call_args_list] == ["GET"] * 4 + ["POST", "GET", "PATCH", "PUT"]
-    create_folder, patch_file, upload = [http.call_args_list[index] for index in (4, 6, 7)]
-    assert create_folder.kwargs["json"] == {"name": "new-run", "mimeType": worker.DRIVE_FOLDER_MIME,
-                                           "parents": ["runs"]}
-    assert patch_file.args[1].endswith("/existing-image")
-    assert patch_file.kwargs["params"] == {"uploadType": "resumable"}
-    assert patch_file.kwargs["headers"] == {"Authorization": "Bearer private-drive-token",
-                                         "X-Upload-Content-Length": "5"}
-    assert upload.args[1] == "https://upload.example/session" and upload.kwargs["headers"] == {"Content-Length": "5"}
-
-
-@pytest.mark.parametrize(("kaggle", "on_drive", "uploads"), [
-    (False, True, False),
-    (True, True, True),
-    (False, False, True),
-])
-def test_publish_artifact_uploads_only_when_needed(monkeypatch, tmp_path, kaggle, on_drive, uploads):
-    monkeypatch.setenv("DRIVE_ACCESS_TOKEN", "tok")
-    if kaggle:
-        monkeypatch.setenv("COLAB_ULTRA_KAGGLE", "1")
-    project = Path("/content/drive/MyDrive/ColabUltra/demo") if on_drive else tmp_path / "demo"
-    relative = "runs/run/image.png"
-    path = project / relative
+    code = tmp_path / "demo" / "code"
+    path = code / "pipeline_worker.json"
+    config = '{"run_name": "from-drive"}'
+    entry = {"id": "config", "size": str(len(config))}
     drive = Mock()
-    monkeypatch.setattr(worker, "_Drive", drive)
+    drive.folder.return_value = "code-id"
+    drive.find.return_value = entry
 
-    worker._publish_artifact(path, project, relative)
+    def download(_entry, dest, **_kwargs):
+        dest.write_text(config if available else "{")
+        if not available:
+            raise OSError("incomplete download")
 
-    if uploads:
-        drive.assert_called_once_with("tok")
-        drive.return_value.upload.assert_called_once_with(path, ("ColabUltra", "demo", "runs", "run", "image.png"))
-    else:
-        drive.assert_not_called()
+    drive.download.side_effect = download
+    factory = Mock(return_value=drive)
+    monkeypatch.setattr(worker, "_Drive", factory)
+
+    assert worker._settings(code)["run_name"] == ("from-drive" if available else worker.DEFAULTS["run_name"])
+    assert path.is_file() is available
+    factory.assert_called_once_with("drive-token")
+    drive.folder.assert_called_once_with(("ColabUltra", "demo", "code"), deadline=None)
+    drive.find.assert_called_once_with("code-id", path.name, deadline=None)
+    if available:
+        path.write_text('{"run_name": "local"}')
+        assert worker._settings(code)["run_name"] == "local"
+        factory.assert_called_once()
+
+
+@pytest.mark.parametrize("in_code", [True, False], ids=["project-code", "project-root"])
+def test_no_drive_edit_image_pulls_from_project(monkeypatch, tmp_path, in_code):
+    monkeypatch.setenv("DRIVE_ACCESS_TOKEN", "drive-token")
+    monkeypatch.setattr(worker.os.path, "ismount", lambda _: False)
+    monkeypatch.setattr(worker.os, "sync", Mock())
+    project = tmp_path / "demo"
+    code = project / "code"
+    project_parts = ("ColabUltra", "demo")
+    code_folder = (*project_parts, "code", "refs")
+    root_folder = (*project_parts, "refs")
+    entry = {"id": "image", "size": "5"}
+    drive = Mock()
+    drive.folder.side_effect = lambda parts, **_: "image-folder" if parts == (code_folder if in_code else root_folder) else None
+    drive.find.return_value = entry
+    drive.download.side_effect = lambda _entry, dest, **_: dest.write_bytes(b"image")
+    monkeypatch.setattr(worker, "_Drive", Mock(return_value=drive))
+
+    path = worker._wait_for_edit_image("refs/tile.png", code, project, timeout_sec=3)
+
+    assert path == code / "refs/tile.png"
+    assert path.read_bytes() == b"image"
+    assert [request.args[0] for request in drive.folder.call_args_list] == (
+        [code_folder] if in_code else [code_folder, root_folder]
+    )
 
 
 def test_worker_discovers_bundled_h3_library(monkeypatch):
@@ -1154,16 +1048,14 @@ def test_worker_discovers_bundled_h3_library(monkeypatch):
 
 
 @pytest.mark.parametrize("concurrent_install", [False, True])
-def test_kaggle_pulls_synced_h3_library_when_missing(monkeypatch, tmp_path, concurrent_install):
+def test_kaggle_pulls_synced_h3_library_when_missing(monkeypatch, tmp_path, concurrent_install, drive_api_mode):
     scripts = tmp_path / "scripts"
     monkeypatch.setattr(worker, "REMOTE_SCRIPTS", scripts)
     monkeypatch.delattr(worker, "__file__")
-    monkeypatch.setenv("COLAB_ULTRA_KAGGLE", "1")
-    monkeypatch.setenv("COLAB_ULTRA_DRIVE_TOKEN", "private-drive-token")
     monkeypatch.setitem(sys.modules, "h3_infer", None)
     monkeypatch.setattr(sys, "path", sys.path.copy())
     file = {"id": "init", "name": "__init__.py", "size": "4", "mimeType": "text/x-python"}
-    models = {"id": "models", "name": "models", "mimeType": worker.DRIVE_FOLDER_MIME}
+    models = {"id": "models", "name": "models", "mimeType": worker.shard_io.DRIVE_FOLDER_MIME}
     responses = iter([{"files": [{"id": key}]} for key in ("hub", "scripts", "package")] + [
         {"files": [file], "nextPageToken": "more"}, {"files": [models]}, {"files": [file]},
     ])
@@ -1179,7 +1071,7 @@ def test_kaggle_pulls_synced_h3_library_when_missing(monkeypatch, tmp_path, conc
         return Mock(**{"json.return_value": next(responses)})
 
     http = Mock(side_effect=request)
-    monkeypatch.setitem(sys.modules, "requests", SimpleNamespace(request=http))
+    monkeypatch.setitem(sys.modules, "requests", SimpleNamespace(Session=lambda: SimpleNamespace(request=http)))
     if concurrent_install:
         def replace_with_concurrent_install(package, target):
             assert target == scripts / "h3_infer"
@@ -1224,15 +1116,14 @@ def test_dit_dry_run_uses_configured_variant(monkeypatch, tmp_path, capsys):
 def test_dry_run_direct_and_in_colab_kernel(monkeypatch, tmp_path, capsys):
     code = tmp_path / "code"
     code.mkdir()
-    (code / "pipeline_worker.json").write_text(json.dumps({"embed_queue": "text-queue"}), encoding="utf-8")
+    (code / "pipeline_worker.json").write_text(json.dumps({"shard_size": 37}), encoding="utf-8")
     source = Path(worker.__file__).resolve()
-    monkeypatch.setenv("COLAB_ULTRA_REDIS_URL", "https://private-token@invalid.example")
     monkeypatch.setenv("COLAB_ULTRA_WORKER_ROLE", "dit")
     monkeypatch.setenv("COLAB_ULTRA_WORKER_ID", "env-worker")
     result = subprocess.run([sys.executable, "-B", "-S", str(source), "--role", "embed", "--worker-id", "t4",
                              "--dry-run"], cwd=tmp_path, capture_output=True, text=True, check=True)
     assert "role=embed worker_id=t4" in result.stdout
-    assert "text-queue" in result.stdout and "Upstream queues: []" in result.stdout
+    assert '"shard_size": 37' in result.stdout
     assert "processor/tokenizer.json" in result.stdout
     assert "minimax-h3-qwen3vl-32b/int8-convrot: qwen3vl_32b_minimax_h3_int8_convrot.safetensors" in result.stdout
     assert "transformer/" not in result.stdout and "private-token" not in result.stdout
@@ -1245,7 +1136,7 @@ def test_dry_run_direct_and_in_colab_kernel(monkeypatch, tmp_path, capsys):
     exec(compile(source.read_text(encoding="utf-8"), str(source), "exec"), {"__name__": "__main__"})
     out = capsys.readouterr().out
     assert "role=vae worker_id=env-worker" in out
-    assert "Upstream queues: ['text-queue', 'h3_pipe_dit']" in out
+    assert '"shard_size": 37' in out
     assert "vae/config.json, vae/diffusion_pytorch_model.safetensors" in out
     assert "processor/" not in out and "transformer/" not in out and "private-token" not in out
 
@@ -1261,7 +1152,6 @@ def test_embed_vae_dry_run(monkeypatch, tmp_path, capsys):
     assert "processor/tokenizer.json" in out and "vae/config.json" in out
     assert "minimax-h3-qwen3vl-32b/int8-convrot: qwen3vl_32b_minimax_h3_int8_convrot.safetensors" in out
     assert "transformer/" not in out
-    assert "embed_vae_queue" not in out
 
 
 def test_worker_script_path_uses_project_code_then_synced_scripts(monkeypatch, tmp_path):
@@ -1290,14 +1180,13 @@ def test_embed_vae_launch_order_and_environment(monkeypatch, tmp_path, gpu_count
     code = tmp_path / "code"
     code.mkdir()
     monkeypatch.chdir(code)
-    redis_url = "https://private-redis-token@example.test"
-    monkeypatch.setenv("COLAB_ULTRA_REDIS_URL", redis_url)
     if mask is not None:
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
     if override:
         monkeypatch.setenv("COLAB_ULTRA_TE_OFFLOAD_LAYERS", "16")
         monkeypatch.setenv("COLAB_ULTRA_VAE_TILE_BATCH_SIZE", "10")
-    monkeypatch.setattr(worker, "_cu_drive_tok", "private-drive-token", raising=False)
+    monkeypatch.setenv("DRIVE_ACCESS_TOKEN", "private-drive-token")
+    (code / "pipeline_worker.json").write_text("{}")
     sleep = Mock()
     monkeypatch.setattr(worker.time, "sleep", sleep)
     staged = tmp_path / "staged"
@@ -1331,7 +1220,7 @@ def test_embed_vae_launch_order_and_environment(monkeypatch, tmp_path, gpu_count
         count.assert_called_once_with()
         ensure_h3_import_path.assert_called_once_with()
         assert os.environ.get("CUDA_VISIBLE_DEVICES") == mask
-        suffix = args[6].removeprefix("kaggle-")
+        suffix = args[-1].removeprefix("kaggle-")
         if suffix == "embed":
             return embed
         if suffix == "vae-1":
@@ -1357,7 +1246,7 @@ def test_embed_vae_launch_order_and_environment(monkeypatch, tmp_path, gpu_count
                 "hf://Comfy-Org/MiniMax-H3-Image/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
         },
     })
-    expected_children = [("embed", "embed", active_mask)]
+    expected_children = [("embed", "embed", "0" if gpu_count >= 2 else active_mask)]
     if gpu_count >= 2:
         expected_children.extend([("vae", "vae-1", "1"), ("vae", "vae-0", "0")])
         embed.wait.assert_not_called()
@@ -1367,11 +1256,13 @@ def test_embed_vae_launch_order_and_environment(monkeypatch, tmp_path, gpu_count
         sleep.assert_not_called()
 
     for entry, (role, suffix, gpu) in zip(popen.call_args_list, expected_children, strict=True):
-        assert entry.args[0] == [sys.executable, "-u", str(Path(worker.__file__).resolve()), "--role", role,
+        assert entry.args[0] == [sys.executable, "-u", str(Path(worker.__file__).resolve()), "--shard-size", "100",
+                                 "--wait-for-upstream", "--prefetch-workers", "2", "--prefetch-buffer", "4",
+                                 "--save-workers", "2", "--save-buffer", "4", "--shard-prefetch", "1",
+                                 "--shard-publish-workers", "1", "--order", "reverse" if suffix == "vae-1" else "forward", "--role", role,
                                  "--worker-id", f"kaggle-{suffix}"]
         env = entry.kwargs["env"]
         assert env.get("CUDA_VISIBLE_DEVICES") == gpu
-        assert env["COLAB_ULTRA_REDIS_URL"] == redis_url
         assert env["COLAB_ULTRA_DRIVE_TOKEN"] == "private-drive-token"
         assert env["COLAB_ULTRA_STAGED_MODELS"] == str(staged)
         assert env.get("COLAB_ULTRA_VAE_DEVICE") == ("cuda" if role == "vae" else None)
@@ -1395,7 +1286,7 @@ def test_embed_vae_concurrent_failure_terminates_sibling(monkeypatch, tmp_path, 
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(device_count=lambda: 2)))
     monkeypatch.setattr(worker.subprocess, "Popen", launch)
 
-    assert worker._launch_embed_vae(tmp_path / "worker.py", tmp_path, "worker", "https://example.test", tmp_path) == expected
+    assert worker._launch_embed_vae(tmp_path / "worker.py", tmp_path, "worker", tmp_path, worker.DEFAULTS) == expected
     assert launch.call_count == 2
     failed.terminate.assert_not_called()
     assert sibling.method_calls[-4:] == [call.terminate(), call.wait(timeout=5), call.kill(), call.wait()]
@@ -1410,7 +1301,7 @@ def test_embed_vae_cleans_up_if_polling_is_interrupted(monkeypatch, tmp_path):
     monkeypatch.setattr(worker.time, "sleep", Mock(side_effect=KeyboardInterrupt))
 
     with pytest.raises(KeyboardInterrupt):
-        worker._launch_embed_vae(tmp_path / "worker.py", tmp_path, "worker", "https://example.test", tmp_path)
+        worker._launch_embed_vae(tmp_path / "worker.py", tmp_path, "worker", tmp_path, worker.DEFAULTS)
     for child in (embed, vae1):
         assert child.method_calls == [call.poll(), call.poll(), call.terminate(), call.wait(timeout=5)]
 
@@ -1422,7 +1313,7 @@ def test_embed_vae_sequential_embed_failure_skips_vae(monkeypatch, tmp_path, fai
     launch = Mock(return_value=embed)
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(device_count=lambda: 1)))
     monkeypatch.setattr(worker.subprocess, "Popen", launch)
-    args = (tmp_path / "worker.py", tmp_path, "worker", "https://example.test", tmp_path)
+    args = (tmp_path / "worker.py", tmp_path, "worker", tmp_path, worker.DEFAULTS)
     if failure is KeyboardInterrupt:
         embed.wait.side_effect = [KeyboardInterrupt, 0]
         with pytest.raises(KeyboardInterrupt):
@@ -1453,52 +1344,21 @@ def test_mocked_pipeline_handoff(monkeypatch, tmp_path):
     (code / "pipeline_worker.json").write_text(json.dumps({"run_name": "images", "vae_tile_batch_size": 2}),
                                                encoding="utf-8")
     monkeypatch.chdir(code)
-    redis_url = "https://fake-token@example.test"
-    monkeypatch.setenv("COLAB_ULTRA_REDIS_URL", redis_url)
-    monkeypatch.setattr(worker, "_install_redis", Mock(side_effect=AssertionError("REST requires no Redis package")))
     monkeypatch.setattr(worker.time, "sleep", Mock())
     events = []
     monkeypatch.setattr(worker.os, "sync", lambda: events.append("sync"))
 
     def save(payload, path):
-        assert Path("/tmp").resolve() in path.resolve().parents
-        assert tmp_path not in path.parents
+        assert current_thread() is not main_thread()
         path.write_bytes(pickle.dumps(payload))
 
     def load(path, *, map_location, weights_only):
+        assert current_thread() is not main_thread()
         assert (map_location, weights_only) == ("cpu", True)
         return pickle.loads(path.read_bytes())
 
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(bfloat16="bfloat16", load=load, save=save))
-    client = FakeRedis()
-    queue_names = {role: worker.DEFAULTS[f"{role}_queue"] for role in worker.STAGE_ROLES}
-
-    class ObservedQueue(queue.TaskQueue):
-        def __init__(self, url, name):
-            assert url == redis_url
-            super().__init__(url, name, client=client)
-
-        def push(self, tasks):
-            if self.name != queue_names["embed"]:
-                (task,) = tasks
-                rel = task.get("latents_rel", task["prompt_embeds_rel"])
-                assert (tmp_path / rel).stat().st_size > 0
-                events.append(("push", self.name, task["slug"]))
-            return super().push(tasks)
-
-        def ack(self, msg_id, slug, worker_id, *, output):
-            assert (tmp_path / output).stat().st_size > 0
-            events.append(("ack", self.name, slug))
-            return super().ack(msg_id, slug, worker_id, output=output)
-
-        def report_progress(self, slug, worker_id, step):
-            events.append(("progress", self.name, slug, step))
-            return super().report_progress(slug, worker_id, step)
-
-    ensure = Mock()
-    remote = {"queue": SimpleNamespace(TaskQueue=ObservedQueue), "recipe": recipe,
-              "models": SimpleNamespace(ensure=ensure, check_relative=models.check_relative)}
-    monkeypatch.setattr(worker, "_import_remote", remote.__getitem__)
+    monkeypatch.setenv("COLAB_ULTRA_STAGED_MODELS", str(tmp_path))
     embed_model, vae_model = object(), object()
     load_embed = Mock(return_value=embed_model)
     load_vae = Mock(return_value=(vae_model, 2))
@@ -1520,10 +1380,10 @@ def test_mocked_pipeline_handoff(monkeypatch, tmp_path):
                 self.resident = False
                 events.append("dit_exit")
 
-        def __call__(self, path, *, height, width, seed, output_type, return_stats, step_callback):
+        def __call__(self, payload, *, height, width, seed, output_type, return_stats, step_callback):
+            assert current_thread() is main_thread()
             assert self.resident and output_type == "latent" and return_stats
             assert (width, height, seed) == (65, 33, 123)
-            payload = load(path, map_location="cpu", weights_only=True)
             assert payload["prompt"] == "mountains"
             assert payload["prompt_embeds"].dtype == "bfloat16"
             assert payload["text_token_tags"].value == "tags"
@@ -1535,84 +1395,34 @@ def test_mocked_pipeline_handoff(monkeypatch, tmp_path):
     monkeypatch.setattr(worker, "_load_dit", load_dit)
 
     class Image:
-        def save(self, path, *, compress_level):
+        def save(self, path, *, format, compress_level):
+            assert current_thread() is not main_thread()
             assert compress_level == 3
-            assert path.parent.parent == tmp_path / "runs" / "images"
+            assert format == "PNG"
             assert not (path.parent.parent / path.name).exists()
             path.write_bytes(b"mock PNG")
 
     def decode(vae, latents, output_size, tile_batch_size):
+        assert current_thread() is main_thread()
         assert vae is vae_model and latents.value == "latents"
         assert output_size == [96, 64] and tile_batch_size == 2
         return Image()
 
     monkeypatch.setattr(worker, "_decode_image", decode)
 
-    def upload(local_path, relative):
-        path = Path(local_path)
-        assert path == tmp_path / relative and path.stat().st_size > 0
-        if path.suffix in (".png", ".json"):
-            assert path.with_suffix(".json").is_file() and path.with_suffix(".png").is_file()
-        events.append(("upload", relative))
-
-    monkeypatch.setattr(worker, "_cu_upload_large_to_drive", upload, raising=False)
-    queues = {role: ObservedQueue(redis_url, name) for role, name in queue_names.items()}
-    slugs = ("first", "second")
-    queues["embed"].push([{"slug": slug, "prompt": "mountains", "width": 65, "height": 33, "seed": 123}
-                          for slug in slugs])
-    worker_ids = {"embed": "t4", "dit": "l4", "vae": "cpu"}
-    for role, worker_id in worker_ids.items():
-        assert worker.main(["--role", role, "--worker-id", worker_id]) == 0
-        assert queues[role].status()["counts"] == {"done": 2}
-        assert queues[role].status()["workers"][worker_id]["status"] == "stopped"
-        assert queues[role].status()["all_done"]
-        if role != "vae":
-            downstream = "dit" if role == "embed" else "vae"
-            assert queues[downstream].status()["counts"] == {"queued": 2}
-
-    assert ensure.call_count == 4
-    (processor, text_weights, dit_weights, vae_weights) = ensure.call_args_list
-    bf16_dir = processor.kwargs["to"]
-    assert processor.args[:2] == worker.IMAGE_GROUP
-    assert all(key.startswith("processor/") for key in processor.args[2])
-    assert text_weights.args == (*worker.TE_GROUP, worker.TE_FILES)
-    assert dit_weights.args[2] == {key: url for key, url in worker.BF16_FILES.items() if not key.startswith("processor/")}
-    assert set(vae_weights.args[2]) == {"vae/config.json", "vae/diffusion_pytorch_model.safetensors"}
-    load_embed.assert_called_once_with(worker._settings(code), bf16_dir, text_weights.kwargs["to"])
-    load_dit.assert_called_once_with(worker._settings(code), bf16_dir)
-    load_vae.assert_called_once_with(bf16_dir, worker._settings(code))
-    encode.assert_called_once_with(embed_model, "mountains", [])
-
-    embed_outputs = queues["embed"].status()["tasks"]
-    embed_relative = embed_outputs["first"]["output"]
-    assert embed_relative == embed_outputs["second"]["output"]
-    assert Path(embed_relative).parent == Path("runs/h3_embeds_cache")
-    assert events.count("sync") == 7  # one embedding, two latents, two images, two JSON files
-    assert events.count("dit_enter") == events.count("dit_exit") == 1
-    for index, slug in enumerate(slugs):
-        run_dir = tmp_path / "runs" / "images"
-        image = run_dir / f"{slug}.png"
-        assert image.read_bytes() == b"mock PNG"
-        assert events.index(("upload", f"runs/images/{slug}.png")) < events.index(("upload", f"runs/images/{slug}.json"))
-        assert events.index(("upload", f"runs/images/{slug}.json")) < events.index(("ack", queue_names["vae"], slug))
-        assert queues["vae"].status()["tasks"][slug]["output"] == str(image)
-        stats = json.loads((run_dir / f"{slug}.json").read_text(encoding="utf-8"))
-        assert stats["embed_cache_hit"] is bool(index)
-        assert [stats[key] for key in ("embed_worker", "dit_worker", "vae_worker")] == ["t4", "l4", "cpu"]
-        assert stats["output_size"] == [96, 64] and stats["seed"] == 123
-        assert stats["step_ms"] == list(range(6)) and all(isinstance(ms, float) for ms in stats["step_ms"])
-        assert stats["peak_vram_bytes"] == 789 and stats["active_attention_backend"] == "sageattention"
-        for upstream, downstream in (("embed", "dit"), ("dit", "vae")):
-            push_index = events.index(("push", queue_names[downstream], slug))
-            assert push_index < events.index(("ack", queue_names[upstream], slug))
-            if upstream == "dit":
-                assert events[push_index - 1] == "sync"
-            elif index == 0:
-                assert events[push_index - 2:push_index] == ["sync", ("upload", embed_relative)]
-        dit_steps = [event[3] for event in events
-                     if isinstance(event, tuple) and event[:3] == ("progress", queue_names["dit"], slug)]
-        assert dit_steps == [f"dit_step_{step}/6" for step in range(1, 7)]
-        assert ("progress", queue_names["vae"], slug, "decoding_vae") in events
+    prompt = dict(slug="scene", prompt="mountains", width=65, height=33, seed=123)
+    (code / "prompts.json").write_text(json.dumps([prompt]))
+    for role in worker.STAGE_ROLES:
+        assert worker.main(["--role", role, "--worker-id", role + "-1"]) == 0
+    run = tmp_path / "runs" / "images"
+    assert (run / "scene.png").read_bytes() == b"mock PNG"
+    stats = json.loads((run / "scene.json").read_text())
+    assert stats["dit_worker"] == "dit-1" and stats["embed_worker"] == "embed-1"
+    assert stats["output_size"] == [96, 64]
+    assert all(s["all_done"] for s in worker.shard_io.inspect_run_status(run)["stages"].values())
+    assert sorted(p.relative_to(run).as_posix() for p in run.rglob("*.tar")) == [
+        "embeds/shard_00.tar", "latents/shard_00.tar"]
+    assert not list(tmp_path.rglob("*.pt"))
 
 
 def test_edit_embeddings_use_reference_content(monkeypatch, tmp_path):
@@ -1631,84 +1441,48 @@ def test_edit_embeddings_use_reference_content(monkeypatch, tmp_path):
     monkeypatch.setattr(worker, "_save_pt", save)
     model, progress = object(), Mock()
     settings = worker._settings(code)
-    task = {"slug": "edit", "prompt": "Lighten <Picture 1>", "edit_image": "reference.png"}
-    embed_path, metadata = worker._embed_task(model, settings, code, task, progress)
-    assert Path(embed_path).parent == Path("runs/h3_embeds_cache")
+    task = {"_output_dir": tmp_path, "slug": "edit", "prompt": "Lighten <Picture 1>", "edit_image": "reference.png"}
+    monkeypatch.setattr(worker, "_load_vision_image", lambda path: path)
+    stage = worker.shard_worker.EmbeddingStage(lambda t: worker._load_embed_item(settings, code, t),
+                                              lambda *args: worker._encode_embed(model, *args), worker._save_pt)
+
+    def embed(t):
+        return stage.save(t, stage.compute(t, stage.load(t), progress))
+
+    embed_path, metadata = embed(task)
+    assert Path(embed_path).parent == tmp_path
     assert not metadata["embed_cache_hit"]
     encode.assert_called_once_with(model, task["prompt"], [code / "reference.png"])
-    cached_path, metadata = worker._embed_task(model, settings, code, {**task, "edit_image": ["copy.png"]}, progress)
+    cached_path, metadata = embed({**task, "edit_image": ["copy.png"]})
     assert metadata["embed_cache_hit"] and cached_path == embed_path
     (code / "reference.png").write_bytes(b"different image bytes")
-    new_path, metadata = worker._embed_task(model, settings, code, task, progress)
+    new_path, metadata = embed(task)
     assert not metadata["embed_cache_hit"] and new_path != embed_path
-
-
-@pytest.mark.parametrize("upload_error", [None, RuntimeError("Drive unavailable")])
-def test_embed_live_upload_only_on_cache_miss(monkeypatch, tmp_path, capsys, upload_error):
-    code = tmp_path / "code"
-    code.mkdir()
-    (code / "pipeline_worker.json").write_text('{"embeds_dir": "runs/custom/"}', encoding="utf-8")
-    settings = worker._settings(code)
-    task = {"slug": "upload", "prompt": "mountains"}
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
-        bfloat16="bfloat16", save=lambda payload, path: path.write_bytes(pickle.dumps(payload)),
-    ))
-    monkeypatch.setattr(worker.os, "sync", Mock())
-    monkeypatch.setattr(worker, "_encode_prompt", Mock(return_value=(MockTensor("embedding"), MockTensor("tags"))))
-
-    def upload(local_path, relative):
-        assert isinstance(local_path, str) and Path(local_path) == tmp_path / relative
-        assert pickle.loads(Path(local_path).read_bytes())["prompt"] == task["prompt"]
-        worker.os.sync.assert_called_once()
-        if upload_error:
-            raise upload_error
-        return False
-
-    uploader = Mock(side_effect=upload)
-    monkeypatch.setattr(worker, "_cu_upload_large_to_drive", uploader, raising=False)
-    relative, metadata = worker._embed_task(None, settings, code, task, Mock())
-    assert Path(relative).parent == Path("runs/custom")
-    assert not metadata["embed_cache_hit"]
-    cached_relative, metadata = worker._embed_task(None, settings, code, task, Mock())
-    assert cached_relative == relative and metadata["embed_cache_hit"]
-    uploader.assert_called_once_with(str(tmp_path / relative), relative)
-    expected = "[Warn] live Drive upload skipped (RuntimeError): Drive unavailable\n" if upload_error else ""
-    assert capsys.readouterr().out == expected
 
 
 @pytest.fixture
 def dit_stage(monkeypatch, tmp_path):
     code = tmp_path / "code"
     code.mkdir()
-    (code / "pipeline_worker.json").write_text('{"drive_wait_sec": 0}', encoding="utf-8")
-    monkeypatch.chdir(code)
-    redis_url = "https://dit-token@example.test"
-    monkeypatch.setenv("COLAB_ULTRA_REDIS_URL", redis_url)
-    monkeypatch.setattr(worker.time, "sleep", Mock())
-    monkeypatch.setattr(worker.os, "sync", Mock())
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
-        save=lambda payload, path: path.write_bytes(pickle.dumps(payload)),
-    ))
-    queues = {role: Mock() for role in worker.STAGE_ROLES}
-    queues["embed"].status.return_value = {"all_done": True}
-    queues["dit"].status.return_value = {"unclaimed": 0}
-    named_queues = {worker.DEFAULTS[f"{role}_queue"]: queue for role, queue in queues.items()}
-    modules = {"queue": SimpleNamespace(TaskQueue=lambda _, name: named_queues[name]),
-               "models": models, "recipe": recipe}
-    monkeypatch.setattr(worker, "_import_remote", modules.__getitem__)
-    monkeypatch.setattr(worker, "_stage_models", Mock(return_value=tmp_path))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(load=lambda p, **kwargs: "loaded embeds",
+                                                            save=lambda payload, p: p.write_bytes(pickle.dumps(payload))))
     pipe = Mock()
-    monkeypatch.setattr(worker, "_load_dit", Mock(return_value=(pipe, "sdpa")))
-    embed_rel = "runs/h3_embeds_cache/encoded.pt"
-    embed_path = tmp_path / embed_rel
-    embed_path.parent.mkdir(parents=True)
-    embed_path.write_bytes(b"embeds")
-    return pipe, queues, {"prompt_embeds_rel": embed_rel, "width": 65, "height": 33, "seed": 123}
+    runner = worker._DiTRunner(pipe, "sdpa", {**worker.DEFAULTS, "drive_wait_sec": 0}, code)
+    return pipe, runner, {"_input": tmp_path / "embed.pt", "_output_dir": tmp_path, "width": 65, "height": 33, "seed": 123}
+
+
+def _run_dit_batch(runner, tasks, complete, fail):
+    stage = worker.pipeline.FunctionStage(load=runner.load, compute_batch=runner.compute_batch, save=runner.save)
+    config = worker.pipeline.PipelineConfig(batch_size=max(1, len(tasks)), prefetch_workers=0, save_workers=0)
+    worker.pipeline.run_item_pipeline(
+        [t for _, t in tasks], stage, config=config,
+        on_complete=lambda t, saved: complete(t["slug"], t, *saved),
+        on_error=lambda t, exc: fail([(t["slug"], t)], exc),
+    )
 
 
 def test_dit_streams_edit_batch_before_next_image(monkeypatch, tmp_path, dit_stage):
-    pipe, queues, common = dit_stage
-    dit, vae = queues["dit"], queues["vae"]
+    pipe, runner, common = dit_stage
     first_ref, last_ref = (tmp_path / "code" / name for name in ("first.png", "last.png"))
     for path in (first_ref, last_ref):
         path.write_bytes(b"reference")
@@ -1718,7 +1492,6 @@ def test_dit_streams_edit_batch_before_next_image(monkeypatch, tmp_path, dit_sta
         ("3-0", {**common, "slug": "last", "edit_image": ["last.png", "first.png"], "seed": 3}),
         ("4-0", {**common, "slug": "bad-ref", "edit_image": "last.png", "seed": 4}),
     ]
-    dit.claim_batch.side_effect = [tasks, [], []]
     monkeypatch.setattr(sys.modules["torch"], "inference_mode", nullcontext, raising=False)
     events = []
     state = None
@@ -1755,7 +1528,7 @@ def test_dit_streams_edit_batch_before_next_image(monkeypatch, tmp_path, dit_sta
 
     def run(embeds, *, height, width, seed, latents, output_type, return_stats, step_callback, ref_latents=None):
         assert state == "dit" and return_stats and output_type == "latent"
-        assert (height, width) == (33, 65) and embeds == tmp_path / common["prompt_embeds_rel"]
+        assert (height, width) == (33, 65) and embeds == "loaded embeds"
         assert latents == f"initial {seed}"
         assert ref_latents == ([f"encoded {seed}"] if seed != 2 else None)
         events.append(("run", seed))
@@ -1764,41 +1537,36 @@ def test_dit_streams_edit_batch_before_next_image(monkeypatch, tmp_path, dit_sta
         step_callback(0, None, None)
         return MockTensor(f"final {seed}"), SimpleNamespace(step_ms=(10,), peak_vram_bytes=None)
 
-    def push(tasks):
-        (task,) = tasks
-        path = tmp_path / task["latents_rel"]
+    def complete(_, task, path, fields):
         assert pickle.loads(path.read_bytes())["latents"].value == f"final {task['seed']}"
-        events.append(("push", task["slug"]))
+        events.append(("saved", task["slug"]))
 
     pipe._initial_latents = Mock(side_effect=init_latents)
     pipe._encode_references = Mock(side_effect=encode)
     pipe.side_effect = run
-    vae.push.side_effect = push
-    dit.ack.side_effect = lambda msg_id, slug, *_args, **_kwargs: events.append(("ack", slug))
-
-    assert worker.main(["--role", "dit", "--worker-id", "l4"]) == 0
+    fail = Mock()
+    _run_dit_batch(runner, tasks, complete, fail)
+    runner.close()
     assert events == [
         "vae enter", ("initial", 1), ("encode", 1), ("initial", 2), ("initial", 3), ("encode", 3),
-        ("initial", 4), ("encode", 4), "vae exit", "dit enter", ("run", 1), ("push", "first"),
-        ("ack", "first"), ("run", 2), ("run", 3), ("push", "last"), ("ack", "last"), "dit exit",
+        ("initial", 4), ("encode", 4), "vae exit", "dit enter", ("run", 1),
+        ("run", 2), ("run", 3), ("saved", "first"), ("saved", "last"), "dit exit",
     ]
     assert pipe._generation_sizes.call_args_list == [call(33, 65, None)] * len(tasks)
     pipe._vae_on_device.assert_called_once_with()
     pipe.keep_dit_resident.assert_called_once_with()
     pipe.generate_batch.assert_not_called()
-    assert dit.fail.call_args_list == [call("4-0", "bad-ref", "l4", "ValueError: reference decoding failed"),
-                                      call("2-0", "bad-dit", "l4", "RuntimeError: DiT failed")]
+    assert [str(c.args[1]) for c in fail.call_args_list] == ["DiT failed", "reference decoding failed"]
 
 
 def test_dit_mixed_batches_release_and_restore_residency(monkeypatch, tmp_path, capsys, dit_stage):
-    pipe, queues, common = dit_stage
-    dit, vae = queues["dit"], queues["vae"]
+    pipe, runner, common = dit_stage
     front = tmp_path / "code" / "front.png"
     back = tmp_path / "data" / "back.png"
     back.parent.mkdir()
     for path in (front, back):
         path.write_bytes(b"reference")
-    dit.claim_batch.side_effect = [
+    batches = [
         [("1-0", {**common, "slug": "first"}), ("2-0", {**common, "slug": "bad-text", "width": 0})],
         [("3-0", {**common, "slug": "second"})],
         [("4-0", {**common, "slug": "missing", "edit_image": "missing.png"}),
@@ -1812,10 +1580,6 @@ def test_dit_mixed_batches_release_and_restore_residency(monkeypatch, tmp_path, 
     clock = 0.0
     events = []
     monkeypatch.setattr(worker.time, "perf_counter", lambda: clock)
-    worker.os.sync.side_effect = lambda: events.append("sync")
-    dit.ack.side_effect = lambda *args, **kwargs: events.append(("ack", args[1]))
-    vae.push.side_effect = lambda tasks: events.append(("push", tasks[0]["slug"]))
-
     @contextmanager
     def residency():
         nonlocal resident
@@ -1832,7 +1596,7 @@ def test_dit_mixed_batches_release_and_restore_residency(monkeypatch, tmp_path, 
 
     def text_call(path, *, height, width, seed, output_type, return_stats, step_callback):
         assert resident and output_type == "latent" and return_stats
-        assert path == tmp_path / common["prompt_embeds_rel"]
+        assert path == "loaded embeds"
         assert (height, width, seed) == (33, 65, 123)
         events.append("text")
         step_callback(0, None, None)
@@ -1841,7 +1605,7 @@ def test_dit_mixed_batches_release_and_restore_residency(monkeypatch, tmp_path, 
     def edit_call(items, *, output_type, return_stats, step_callback):
         nonlocal clock
         assert not resident and output_type == "latent" and return_stats
-        base = {"prompt_embeds": tmp_path / common["prompt_embeds_rel"], "width": 65, "height": 33, "seed": 123}
+        base = {"prompt_embeds": "loaded embeds", "width": 65, "height": 33, "seed": 123}
         assert items == [{**base, "edit_images": [str(front)]}, {**base, "seed": 25},
                          {**base, "edit_images": [str(back), str(front)]}]
         events.append("batch")
@@ -1854,87 +1618,11 @@ def test_dit_mixed_batches_release_and_restore_residency(monkeypatch, tmp_path, 
 
     pipe.side_effect = text_call
     pipe.generate_batch.side_effect = edit_call
-    assert worker.main(["--role", "dit", "--worker-id", "l4"]) == 0
-
-    assert [event for event in events if isinstance(event, str) and event != "sync"] == [
-        "enter", "text", "text", "exit", "batch", "enter", "text", "exit",
-    ]
-    assert pipe.generate_batch.call_count == 1
-    assert dit.claim_batch.call_args_list == [call("l4", count=4, reclaim_idle_ms=300_000, block_ms=2000)] * 6
-    assert dit.fail.call_args_list == [
-        call("2-0", "bad-text", "l4", "ValueError: Output height and width must be positive"),
-        call("4-0", "missing", "l4", f"FileNotFoundError: Reference image 'missing.png' missing under {tmp_path}"),
-    ]
-    slugs = ("first", "second", "edit", "mixed-text", "multi-edit", "last")
-    expected_acks = []
-    for msg_id, slug, handoff in zip((1, 3, 5, 6, 7, 8), slugs, vae.push.call_args_list, strict=True):
-        relative = f"data/h3_latents_cache/pipe_demo/{slug}.pt"
-        (task,) = handoff.args[0]
-        assert (task["slug"], task["latents_rel"], task["dit_worker"]) == (slug, relative, "l4")
-        payload = pickle.loads((tmp_path / relative).read_bytes())
-        assert payload["output_size"] == [96, 64] and payload["seed"] == task["seed"]
-        assert payload["active_attention_backend"] == task["active_attention_backend"] == "sdpa"
-        if slug in ("edit", "mixed-text", "multi-edit"):
-            assert payload["latents"].value == slug
-        expected_acks.append(call(f"{msg_id}-0", slug, "l4", output=relative))
-        push = events.index(("push", slug))
-        assert events[push - 1:push + 2] == ["sync", ("push", slug), ("ack", slug)]
-    assert dit.ack.call_args_list == expected_acks
-    edit_task, mixed_task, multi_task = [handoff.args[0][0] for handoff in vae.push.call_args_list[2:5]]
-    assert (edit_task["dit_sec"], mixed_task["dit_sec"], multi_task["dit_sec"]) == (0.6, 1.5, 0.25)
-    assert edit_task["step_ms"] == [100.0, 500.0] and edit_task["peak_vram_bytes"] == 789
-    assert dit.report_progress.call_args_list == [call(slug, "l4", f"dit_step_{step}/6")
-                                                  for slug, step in zip(slugs, (1, 1, 1, 2, 3, 1), strict=True)]
-    assert "[dit l4] mixed-text dit_step_2/6" in capsys.readouterr().out
-
-
-def test_dit_batch_failure_redacts_and_worker_stop_releases_residency(tmp_path, capsys, dit_stage):
-    pipe, queues, common = dit_stage
-    (tmp_path / "code" / "reference.png").write_bytes(b"reference")
-    dit = queues["dit"]
-    dit.claim_batch.side_effect = [
-        [("1-0", {**common, "slug": "edit", "edit_image": "reference.png"}),
-         ("2-0", {**common, "slug": "mixed-text"})],
-        [("3-0", {**common, "slug": "next-text"})],
-        RuntimeError("claim interrupted"),
-    ]
-    pipe.generate_batch.side_effect = ValueError("dit-token")
-    pipe.return_value = MockTensor("text"), SimpleNamespace(step_ms=(100,), peak_vram_bytes=None)
-    events = []
-
-    @contextmanager
-    def residency():
-        events.append("enter")
-        try:
-            yield
-        finally:
-            events.append("exit")
-
-    pipe.keep_dit_resident.side_effect = residency
-    with pytest.raises(SystemExit, match="claim interrupted"):
-        worker.main(["--role", "dit", "--worker-id", "l4"])
-    assert events == ["enter", "exit"]
-    assert dit.fail.call_args_list == [call("1-0", "edit", "l4", "ValueError: [redacted]"),
-                                      call("2-0", "mixed-text", "l4", "ValueError: [redacted]")]
-    dit.ack.assert_called_once_with("3-0", "next-text", "l4", output="data/h3_latents_cache/pipe_demo/next-text.pt")
-    queues["vae"].push.assert_called_once()
-    stderr = capsys.readouterr().err
-    assert stderr.count("Traceback") == 1 and "ValueError: [redacted]" in stderr and "dit-token" not in stderr
-
-
-def test_task_failure_redacts_credentials_and_continues(monkeypatch, capsys):
-    redis_url = "https://rest%2Ftoken@example.test"
-    own, downstream = Mock(), Mock()
-    own.claim_batch.side_effect = [[("1-0", {"slug": "bad"})], [("2-0", {"slug": "good"})], [], []]
-    own.status.return_value = {"unclaimed": 0}
-    handler = Mock(side_effect=[ValueError(f"{redis_url} rest/token rest%2Ftoken"), ("file.pt", {"next": True})])
-    monkeypatch.setattr(worker.time, "sleep", Mock())
-
-    assert worker._run_loop("embed", "t4", {"embed": own, "dit": downstream}, worker.DEFAULTS,
-                            handler, worker._redis_redactor(redis_url)) == 0
-    own.fail.assert_called_once_with("1-0", "bad", "t4", "ValueError: [redacted] [redacted] [redacted]")
-    downstream.push.assert_called_once_with([{"slug": "good", "next": True, "embed_worker": "t4"}])
-    own.ack.assert_called_once_with("2-0", "good", "t4", output="file.pt")
-    stderr = capsys.readouterr().err
-    assert "Traceback" in stderr and "ValueError" in stderr
-    assert all(secret not in stderr for secret in (redis_url, "rest/token", "rest%2Ftoken"))
+    complete, fail = Mock(), Mock()
+    for batch in batches:
+        _run_dit_batch(runner, batch, complete, fail)
+    runner.close()
+    assert events == ["enter", "text", "text", "exit", "batch", "enter", "text", "exit"]
+    assert [c.args[1]["slug"] for c in complete.call_args_list] == [
+        "first", "second", "edit", "mixed-text", "multi-edit", "last"]
+    assert [c.args[0][0][1]["slug"] for c in fail.call_args_list] == ["bad-text", "missing"]
